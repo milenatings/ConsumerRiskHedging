@@ -1,6 +1,6 @@
-## Topic: Go-E
-# Author: Kenneth Bruninx
-# Last update: November 2022
+## Topic: Optimal risk-averse social planner: ONE welfare maximization (no ADMM, no contracts).
+# Author: Milena Tings
+# Last update: March 2026
 # Optimal risk-averse social planner: ONE welfare maximization (no ADMM, no contracts).
 
 ## 0. Set-up code
@@ -29,11 +29,14 @@ using Base.Threads: @spawn
 using Base: split
 using ArgParse
 using Statistics
+using Dates
 
 println("Define Gurobi environment...")
 const GUROBI_ENV = Gurobi.Env()
 GRBsetparam(GUROBI_ENV, "OutputFlag", "0")
 GRBsetparam(GUROBI_ENV, "Threads", "8")
+GRBsetparam(GUROBI_ENV, "QCPDual", "1")
+GRBsetparam(GUROBI_ENV, "NonConvex", "0")
 println(" ")
 
 # Include only what the social planner needs (no ADMM, no contract markets)
@@ -51,7 +54,7 @@ ts = Dict()
 repr_days = Dict()
 
 # Choose data source: clustered representative days (many scenarios/days) or original (years × fuel)
-USE_CLUSTERED_REPR_DAYS = false   # set true to use Input/clusteredrepresentativedays (decision_variables_short, resulting_profiles)
+USE_CLUSTERED_REPR_DAYS = true   # set true to use Input/clusteredrepresentativedays (decision_variables_short, resulting_profiles)
 
 if USE_CLUSTERED_REPR_DAYS
     clustered_dir = joinpath(home_dir, "Input", "clusteredrepresentativedays")
@@ -119,7 +122,7 @@ else
 end
 
 fuel_prices = CSV.read(joinpath(home_dir, "Input", "fuelprices.csv"), DataFrame, delim=";")
-scenario_overview = CSV.read(joinpath(home_dir, "overview_scenarios.csv"), DataFrame, delim=";")
+#scenario_overview = CSV.read(joinpath(home_dir, "overview_scenarios.csv"), DataFrame, delim=";")
 
 if !isdir(joinpath(home_dir, "Results"))
     mkdir(joinpath(home_dir, "Results"))
@@ -129,7 +132,6 @@ end
 scen_number = 1
 println(" ")
 println(string("######################  Scenario ", scen_number, "  #########################"))
-scenario_overview_row = scenario_overview[scen_number, :]
 data = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
 
 # ---------------------------------------------------------------------------
@@ -143,7 +145,7 @@ agents[:all] = union(agents[:Gen], agents[:Cons])
 
 # EOM system demand and weights
 EOM = Dict()
-define_EOM_parameters!(EOM, data, ts, scenario_overview_row, repr_days, scenarios)
+define_EOM_parameters!(EOM, data, ts, repr_days, scenarios)
 W_matrix = zeros(data["General"]["nReprDays"], length(scenarios))
 for (scen_idx, scen) in scenarios
     yr = scen[:year]
@@ -156,45 +158,149 @@ global_AF_dict = Dict{String, Array{Float64,3}}()
 # ---------------------------------------------------------------------------
 # One model: define parameters then build and solve the planner
 # ---------------------------------------------------------------------------
-mod = Model(optimizer_with_attributes(() -> Gurobi.Optimizer(GUROBI_ENV)))
-define_social_planner_parameters!(mod, data, ts, agents, scenario_overview_row, repr_days, scenarios, fuel_prices, W_matrix, global_AF_dict)
-optimal_social_planner!(mod, agents, data, global_AF_dict, is_risk, EOM)
+beta_sweep = [0.4, 0.2] #[1.0, 0.8, 0.6, 0.4, 0.2]
+sens_str(beta::Float64) = "beta$(replace(string(beta), '.' => '_'))"
+scenario_label = length(scenarios) == 27 ? "27scen" : "9scen"
+
+for beta_val in beta_sweep
+    println(" ")
+    println(string("---- Solving social planner for beta = ", beta_val, " ----"))
+
+    mod = Model(optimizer_with_attributes(() -> Gurobi.Optimizer(GUROBI_ENV)))
+    set_optimizer_attribute(mod, "QCPDual", 1)
+    set_optimizer_attribute(mod, "NonConvex", 0)
+    define_social_planner_parameters!(mod, data, ts, agents, repr_days, scenarios, fuel_prices, W_matrix, global_AF_dict)
+    mod.ext[:parameters][:β] = beta_val
+    optimal_social_planner!(mod, agents, data, global_AF_dict, is_risk, EOM)
 
 # ---------------------------------------------------------------------------
 # Report and save results
 # ---------------------------------------------------------------------------
-println(" ")
-if termination_status(mod) in (MOI.OPTIMAL, MOI.LOCALLY_SOLVED)
-    println("Solution status: ", termination_status(mod))
-    println("Objective value: ", objective_value(mod))
-    # Optional: write key results to CSV (e.g. capacities, welfare per scenario)
-    res_dir = joinpath(home_dir, "Results", "SocialPlanner")
-    if !isdir(res_dir)
-        mkdir(res_dir)
-    end
-    vars = mod.ext[:variables]
-    # Capacities
-    cap_gen_df = DataFrame(Generator=String[], Capacity_GW=Float64[])
-    for r in agents[:Gen]
-        push!(cap_gen_df, (r, value(vars[:cap_gen][r])))
-    end
-    CSV.write(joinpath(res_dir, "generator_capacity.csv"), cap_gen_df, delim=";")
-    pv_stor_df = DataFrame(Consumer=String[], PV_cap_GW=Float64[], Storage_cap_GWh=Float64[])
-    for c in agents[:Cons]
-        push!(pv_stor_df, (c, value(vars[:pv_cap][c]), value(vars[:storage_cap][c])))
-    end
-    CSV.write(joinpath(res_dir, "consumer_capacity.csv"), pv_stor_df, delim=";")
-    # Welfare per scenario
-    if haskey(mod.ext[:expressions], :system_welfare)
-        sw = mod.ext[:expressions][:system_welfare]
-        welfare_df = DataFrame(Scenario=Int[], Welfare=Float64[])
-        for jy in mod.ext[:sets][:JY]
-            push!(welfare_df, (jy, value(sw[jy])))
+    println(" ")
+    qcp_status = get(mod.ext, :qcp_status, termination_status(mod))
+    if qcp_status in (MOI.OPTIMAL, MOI.LOCALLY_SOLVED)
+        println("Solution status: ", qcp_status)
+        println("Objective value: ", mod.ext[:qcp_objective_value])
+        # Write key results in the same folder style as market runs
+        res_dir = joinpath(home_dir, "Results", scenario_label, "SocialPlanner")
+        mkpath(res_dir)
+        sens = sens_str(beta_val)
+        vars = mod.ext[:variables]
+        # Capacities
+        cap_gen_df = DataFrame(Agent=String[], Type=String[], Installed_Capacity_MW=Float64[], PV_Capacity_MW=Union{Missing,Float64}[], Storage_Capacity_MWh=Union{Missing,Float64}[], Inverter_PV_Capacity_MW=Union{Missing,Float64}[], Inverter_Storage_Capacity_MW=Union{Missing,Float64}[])
+        for r in agents[:Gen]
+            push!(cap_gen_df, (r, "Generator", value(vars[:cap_gen][r])*1000, missing, missing, missing, missing))
         end
-        CSV.write(joinpath(res_dir, "welfare_per_scenario.csv"), welfare_df, delim=";")
+        pv_stor_df = DataFrame(Agent=String[], Type=String[], Installed_Capacity_MW=Union{Missing,Float64}[], PV_Capacity_MW=Float64[], Storage_Capacity_MWh=Float64[], Inverter_PV_Capacity_MW=Float64[], Inverter_Storage_Capacity_MW=Float64[])
+        for c in agents[:Cons]
+            push!(pv_stor_df, (c, "Consumer", missing, value(vars[:pv_cap][c])*1000, value(vars[:storage_cap][c])*1000, value(vars[:inverter_cap_pv][c])*1000, value(vars[:inverter_cap_s][c])*1000))
+        end
+        CSV.write(joinpath(res_dir, "Scenario_$(scen_number)_Capacities_$(sens)_SocialPlanner_withrisk.csv"), vcat(cap_gen_df, pv_stor_df), delim=";")
+        # Welfare per scenario
+        if haskey(mod.ext[:expressions], :system_welfare)
+            sw = mod.ext[:expressions][:system_welfare]
+            welfare_df = DataFrame(Scenario=Int[], Welfare=Float64[])
+            for jy in mod.ext[:sets][:JY]
+                push!(welfare_df, (jy, value(sw[jy])))
+            end
+            CSV.write(joinpath(res_dir, "Scenario_$(scen_number)_welfare_per_scenario_$(sens)_SocialPlanner.csv"), welfare_df, delim=";")
+            CSV.write(joinpath(res_dir, "welfare_per_scenario_$(sens).csv"), welfare_df, delim=";")
+        end
+
+        # Time-dependent planner outputs + EOM market clearing prices (duals of market balance)
+        JH = mod.ext[:sets][:JH]
+        JD = mod.ext[:sets][:JD]
+        JY = mod.ext[:sets][:JY]
+        vars = mod.ext[:variables]
+        market_duals = mod.ext[:duals][:market_balance]
+        W = mod.ext[:parameters][:W]
+
+        n_hours = length(JH)
+        n_days = length(JD)
+        n_scenarios = length(JY)
+        total_timesteps = n_hours * n_days * n_scenarios
+
+        timestep_idx = repeat(collect(JH), n_days * n_scenarios)
+        day_idx = repeat(repeat(collect(JD), inner=n_hours), n_scenarios)
+        scenario_idx = repeat(collect(JY), inner=n_hours * n_days)
+
+        # EOM prices: duals of market_balance from same-model LP re-solve (see optimal_social_planner.jl).
+        # Dual is in million €/GWh; export as €/MWh. Welfare is W-weighted but balance is not, so the raw
+        # dual scales with repr-day weight W[jd,jy]. Divide by W for ADMM-comparable spot prices (λ_EOM).
+        price_weighted_flat = [
+            1000 * market_duals[(jh, jd, jy)]
+            for jy in JY for jd in JD for jh in JH
+        ]
+        price_spot_flat = [
+            1000 * market_duals[(jh, jd, jy)] / max(W[jd, jy], 1e-12)
+            for jy in JY for jd in JD for jh in JH
+        ]
+        demand_flat = [1000 * EOM["D"][jh, jd, jy] for jy in JY for jd in JD for jh in JH]
+
+        mat_output = hcat(
+            timestep_idx,
+            day_idx,
+            scenario_idx,
+            price_weighted_flat,
+            price_spot_flat,
+            demand_flat,
+        )
+        headers = [
+            "Timestep", "Day", "Scenario",
+            "Price_EOM_weighted_dual_EUR_per_MWh", "Price_EOM_EUR_per_MWh", "Demand_MWh",
+        ]
+
+        # Generator dispatch: GWh -> MWh
+        for r in agents[:Gen]
+            g_flat = [1000 * value(vars[:g_gen][r][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+            mat_output = hcat(mat_output, g_flat)
+            push!(headers, "G_$r")
+        end
+
+        # Consumer time-series variables: GWh -> MWh
+        for c in agents[:Cons]
+            gpv_flat = [1000 * value(vars[:gpv][c][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+            dela_flat = [1000 * value(vars[:d_ELA][c][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+            dvoll_flat = [1000 * value(vars[:d_VOLL][c][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+            ch_flat = [1000 * value(vars[:ch][c][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+            dis_flat = [1000 * value(vars[:dis][c][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+            e_flat = [1000 * value(vars[:e][c][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+            woff_flat = [1000 * value(vars[:w_off_p][c][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+            winj_flat = [1000 * value(vars[:w_inj_p][c][jh, jd, jy]) for jy in JY for jd in JD for jh in JH]
+
+            mat_output = hcat(
+                mat_output,
+                gpv_flat, dela_flat, dvoll_flat, ch_flat,
+                dis_flat, e_flat, woff_flat, winj_flat,
+            )
+            d_ela_max_flat = [1000 * mod.ext[:planner][:consumers][:d_ELA_max][c][jh, jd, jy] for jy in JY for jd in JD for jh in JH]
+            d_voll_max_flat = [1000 * mod.ext[:planner][:consumers][:d_VOLL_max][c][jh, jd, jy] for jy in JY for jd in JD for jh in JH]
+            mat_output = hcat(mat_output, d_ela_max_flat, d_voll_max_flat)
+            append!(headers, [
+                "gpv_$(c)_MWh", "d_ELA_$(c)_MWh", "d_VOLL_$(c)_MWh", "ch_$(c)_MWh",
+                "dis_$(c)_MWh", "e_$(c)_MWh", "w_off_$(c)_MWh", "w_inj_$(c)_MWh",
+                "d_ELA_max_$(c)_MWh", "d_VOLL_max_$(c)_MWh",
+            ])
+        end
+
+        time_dep_df = DataFrame(mat_output, headers)
+        CSV.write(joinpath(res_dir, "Scenario_$(scen_number)_EOMresults_$(sens)_SocialPlanner_withrisk.csv"), time_dep_df, delim=";")
+        CSV.write(joinpath(res_dir, "time_dependent_results_with_prices_$(sens).csv"), time_dep_df, delim=";")
+
+        # overview_results.csv aligned with market folders
+        overview_path = joinpath(res_dir, "overview_results.csv")
+        overview_df = DataFrame(
+            Sensitivity=[sens],
+            ADMM_Iterations=[1],
+            Walltime_min=[0.0],
+            EOM_Primal_Residual_MWh=[0.0],
+            EOM_Dual_Residual_MWh=[0.0],
+        )
+        CSV.write(overview_path, overview_df, delim=";", append=true)
+        println("Results written to ", res_dir, " for ", sens)
+        restore_social_planner_qcp_form!(mod)
+    else
+        println("Solver did not find optimal solution: ", qcp_status)
     end
-    println("Results written to ", res_dir)
-else
-    println("Solver did not find optimal solution: ", termination_status(mod))
 end
 println(string("##############################################################################################"))

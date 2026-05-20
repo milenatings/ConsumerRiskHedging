@@ -7,21 +7,26 @@ General:
   totConsumersaggegation: 1
   risk: YES #YES or NO, if YES, risk aversion parameters will be used 
   CfD_market_active: NO # YES or NO, if YES, CfD market will be included
-  Pool_market_active: NO # YES or NO, if YES, PPA market will be included
-  AO_market_active: NO # YES or NO, if YES, PPA market will be included
-  gamma: 0.9
-  beta: 0.333
+  CfDPool_market_active: NO # YES or NO, if YES, CfD pool market will be included
+  AOPool_market_active: NO # YES or NO, if YES, pooled AO market will be included
+  AO_market_active: NO # YES or NO, if YES, bilateral AO market will be included
+  gamma: 0.9   # risk: weight on expected vs CVaR (all agents use this)
+  beta: 0.333  # CVaR confidence (all agents use this)
   λ_AO: 100.0 #AO strike price is set exogenously
 
 
 ADMM:
  rho_EOM: 0.1  # rho ADMM penalty term, EOM
  rho_CfD: 0.1  # rho ADMM penalty term, CfD 
- rho_AO: 0.1  # rho ADMM penalty term, AO   
+ rho_AO: 0.1  # rho ADMM penalty term, AO
+ rho_CfD_Pool: 0.0001
+ rho_AO_Pool: 0.0001
  max_iter: 5000 # maximum number of iterations (increase if sum(g) vs demand still differs line-by-line)
  dual_step_scale: 0.01 # price step size: 0.01=conservative, use 1.0 for standard ADMM / faster convergence
  epsilon_EOM: 0.01 # stopping: primal and dual residual <= this (GWh). Tighter = better balance sum(g)=D per timestep.
  epsilon_CfD: 0.1 # stopping criterion - tolerance on "accuracy" with which the coupling constraints are satisfied. Applied to dual and primal residuals.
+ epsilon_CfD_Pool: 0.1
+ epsilon_AO_Pool: 0.1
  epsilon_AO: 0.01 # stopping criterion - tolerance on "accuracy" with which the coupling constraints are satisfied. Applied to dual and primal residuals.
  CircularBufferSize: 10 # number of iterations for which data will be retained, should be at least 2 and less than max_iter
 
@@ -47,8 +52,6 @@ Consumers: # Set of representative consumers
    VOLL: 0.5 # Value of lost load in million €/GWh 
    wwith: 0.0001 # Withdrawal capacity limit in GW (was MW)
    winj: 0.0001 # Injection capacity limit in GW (was MW)\
-   gamma: 0.95 #0.95 # weight of risk measure
-   beta: 0.666 # risk aversion parametrization
 
   TypeB: 
    Share: 0.5  # Share of consumers in overall consumer mix
@@ -68,8 +71,6 @@ Consumers: # Set of representative consumers
    VOLL: 0.5 # Value of lost load in million €/GWh 
    wwith: 0.0001 # Withdrawal capacity limit in GW (was MW)
    winj: 0.0001 # Injection capacity limit in GW (was MW)
-   gamma: 0.95 #0.95 # weight of risk measure
-   beta: 0.666 # risk aversion parametrization
 
   TypeC: 
    Share: 0.25  # Share of consumers in overall consumer mix
@@ -89,8 +90,6 @@ Consumers: # Set of representative consumers
    VOLL: 0.5 # Value of lost load in million €/GWh  
    wwith: 0.0001 # Withdrawal capacity limit in GW (was MW)
    winj: 0.0001 # Injection capacity limit in GW (was MW)
-   gamma: 0.95 #0.95 # weight of risk measure
-   beta: 0.666 # risk aversion parametrization
 
 Generators:
   Baseload:
@@ -101,8 +100,6 @@ Generators:
     i: 5
     CfD: NO
     AO: YES
-    gamma: 0.95 # weight of risk measure
-    beta: 0.666 # risk aversion parametrization
 
   MidMerit:
     a: 0.0 #0.006
@@ -112,8 +109,6 @@ Generators:
     i: 5.0
     CfD: NO
     AO: YES
-    gamma: 0.95 # weight of risk measure
-    beta: 0.666 # risk aversion parametrization
 
   Peak:
     a: 0.0 #0.015
@@ -123,8 +118,6 @@ Generators:
     i: 5
     CfD: NO
     AO: YES
-    gamma: 0.95 # weight of risk measure
-    beta: 0.666 # risk aversion parametrization
 
   WindOnshore:
     a: 0.0
@@ -135,8 +128,6 @@ Generators:
     AF: "WIND_ONSHORE"
     CfD: YES
     AO: NO
-    gamma: 0.95
-    beta: 0.666
 
   SolarCommercial:
     a: 0.0
@@ -147,5 +138,3 @@ Generators:
     AF: "SOLAR_SOUTH"
     CfD: YES
     AO: NO
-    gamma: 0.95
-    beta: 0.666

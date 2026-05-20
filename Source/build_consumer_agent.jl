@@ -1,4 +1,4 @@
-function build_consumer_agent!(mod::Model, global_AF_dict::Dict{String, Array{Float64,3}}, consumer_id::String, data::Dict, is_risk::Bool, CfD_market_active::Bool, Pool_market_active::Bool, AO_market_active::Bool)
+function build_consumer_agent!(mod::Model, global_AF_dict::Dict{String, Array{Float64,3}}, consumer_id::String, data::Dict, is_risk::Bool, CfD_market_active::Bool, CfDPool_market_active::Bool, AOPool_market_active::Bool, AO_market_active::Bool)
     # Extract sets
 
     JH = mod.ext[:sets][:JH]
@@ -52,12 +52,8 @@ function build_consumer_agent!(mod::Model, global_AF_dict::Dict{String, Array{Fl
     mod.ext[:objective] = @objective(mod, Max, 0)
 
 
-
-
     if CfD_market_active
         println("CfD market active for consumer ", consumer_id)
-        mod.ext[:parameters][:S] = Dict(pair => sum(W[jd, jy] * (sum(CfD_AF[pair][jh, jd, jy] for jh in JH)/length(JH)) for jd in JD, jy in JY)  for pair in local_CfD_PAIRS)
-        S = mod.ext[:parameters][:S]
 
         CfD_PAIRS = mod.ext[:sets][:CfD_PAIRS]
         local_CfD_PAIRS = [(c, g) for (c, g) in CfD_PAIRS if c == consumer_id]
@@ -67,25 +63,21 @@ function build_consumer_agent!(mod::Model, global_AF_dict::Dict{String, Array{Fl
             CfD_AF[(c, generator_id)] = global_AF_dict[generator_id]
         end
         mod.ext[:timeseries][:CfD_AF] = CfD_AF
-
+        
         # CfD-related variables
-        D_CfD      = mod.ext[:variables][:D_CfD]    = @variable(mod, [cfd_pair = local_CfD_PAIRS], upper_bound = 0, base_name="cfd_demand")
+        D_CfD      = mod.ext[:variables][:D_CfD] = @variable(mod, [cfd_pair = local_CfD_PAIRS], upper_bound = 0, base_name="cfd_demand")
         profit_CfD = mod.ext[:expressions][:profitCfDutility] = @expression(mod, [jy = JY], 0)
         penalty_CfD = mod.ext[:expressions][:penalty_CfD] = @expression(mod, 0)
 
-    elseif Pool_market_active
-        println("Pool market active for consumer ", consumer_id)
-        # Build a lookup table for AFs for relevant pairs only
-        CfD_AF = Dict{Tuple{String,String}, Any}()
-        for (c, generator_id) in local_CfD_PAIRS
-            CfD_AF[(c, generator_id)] = global_AF_dict[generator_id]
-        end
-        mod.ext[:timeseries][:CfD_AF] = CfD_AF
-        D_Pool      = mod.ext[:variables][:D_Pool]    = @variable(mod, upper_bound = 0, base_name="pool_demand")
-        profit_Pool = mod.ext[:expressions][:profitPoolutility] = @expression(mod, [jy = JY], 0)
-        penalty_Pool = mod.ext[:expressions][:penalty_Pool] = @expression(mod, 0)
+    elseif CfDPool_market_active
+        println("CfD pool market active for consumer ", consumer_id)
+        D_CfDPool      = mod.ext[:variables][:D_CfDPool]    = @variable(mod, upper_bound = 0, base_name="cfd_pool_demand")
+        profit_CfDPool = mod.ext[:expressions][:profitCfDPoolutility] = @expression(mod, [jy = JY], 0)
+        penalty_CfDPool = mod.ext[:expressions][:penalty_CfDPool] = @expression(mod, 0)
+        mod.ext[:constraints][:CfDPool_max] = @constraint(mod, D_CfDPool >= -1000)
+
     else 
-        println("No CfD/Pool market active for consumer ", consumer_id)
+        println("No CfD / CfD pool market active for consumer ", consumer_id)
     end 
 
     if AO_market_active
@@ -95,48 +87,67 @@ function build_consumer_agent!(mod::Model, global_AF_dict::Dict{String, Array{Fl
         D_AO      = mod.ext[:variables][:D_AO]    = @variable(mod, [ao_pair = local_AO_PAIRS], upper_bound = 0, base_name="ao_demand") # in GWh; consumer D_AO ≤ 0, option quantity Q = -D_AO
         profit_AO = mod.ext[:expressions][:profitAOutility] = @expression(mod, [jy = JY], 0)
         penalty_AO = mod.ext[:expressions][:penalty_AO] = @expression(mod, 0)
-        # Option quantity (-D_AO) cannot exceed consumer's peak demand over all (jh, jd, jy). So D_AO >= -maximum(D).
         peak_D = maximum(D)
-        mod.ext[:constraints][:AO_max] = @constraint(mod, [pair in local_AO_PAIRS], D_AO[pair] >= -peak_D)
-
+        n_hours_per_scenario = length(JH) * length(JD)
+        mod.ext[:constraints][:AO_max] = @constraint(mod, [pair in local_AO_PAIRS], D_AO[pair] >= -peak_D * n_hours_per_scenario)
+        
+    elseif AOPool_market_active
+        println("AO pool market active for consumer ", consumer_id)
+        D_AOPool = mod.ext[:variables][:D_AOPool] = @variable(mod, upper_bound = 0, base_name="ao_pool_demand")
+        profit_AOPool = mod.ext[:expressions][:profit_AOPool_utility] = @expression(mod, [jy = JY], 0)
+        penalty_AOPool = mod.ext[:expressions][:penalty_AOPool] = @expression(mod, 0)
+        mod.ext[:constraints][:AOPool_max] = @constraint(mod, D_AOPool >= -1000)
     else
-            println("No AO market active for consumer ", consumer_id)
+            println("No AO or AO pool market active for consumer ", consumer_id)
     end
         
     
     if is_risk
-        print("risk active for consumer", consumer_id)
+        println("risk active for consumer", consumer_id)
         α = mod.ext[:variables][:α] = @variable(mod, base_name="VAR")
         u = mod.ext[:variables][:u] = @variable(mod, [jy = JY], lower_bound = 0, base_name = "tail profit difference") 
-        CVAR = mod.ext[:expressions][:CVAR] = @expression(mod,
-        α - ((1/β) * sum(P[jy] * u[jy] for jy in JY)))
+        CVAR = mod.ext[:expressions][:CVAR] = @expression(mod, 0)
 
         if CfD_market_active && AO_market_active
             if γ < 1
                 mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
                     α - (profit_EOM[jy]+profit_CfD[jy]+profit_AO[jy]) <= u[jy] )
             end  
-        elseif Pool_market_active && AO_market_active
+        elseif CfDPool_market_active && AO_market_active
             if γ < 1
                 mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
-                    α - (profit_EOM[jy]+profit_Pool[jy]+profit_AO[jy]) <= u[jy] )
+                    α - (profit_EOM[jy]+profit_CfDPool[jy]+profit_AO[jy]) <= u[jy] )
             end  
+        elseif CfD_market_active && AOPool_market_active
+            if γ < 1
+                mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
+                    α - (profit_EOM[jy]+profit_AOPool[jy]+profit_CfD[jy]) <= u[jy] )
+            end
+        elseif CfDPool_market_active && AOPool_market_active
+            if γ < 1
+                mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
+                α - (profit_EOM[jy]+profit_CfDPool[jy]+profit_AOPool[jy]) <= u[jy] )
+            end
         elseif CfD_market_active 
             if γ < 1
                 mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
                     α - (profit_EOM[jy]+profit_CfD[jy]) <= u[jy] )
             end  
-        elseif Pool_market_active
+        elseif CfDPool_market_active
             if γ < 1
                 mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
-                    α - (profit_EOM[jy]+profit_Pool[jy]) <= u[jy] )
+                    α - (profit_EOM[jy]+profit_CfDPool[jy]) <= u[jy] )
             end  
         elseif AO_market_active
             if γ < 1
                 mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
                     α - (profit_EOM[jy]+profit_AO[jy]) <= u[jy] )
             end  
-        
+        elseif AOPool_market_active
+            if γ < 1
+                mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
+                    α - (profit_EOM[jy]+profit_AOPool[jy]) <= u[jy] )
+            end
         else
             if γ < 1
                 mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],

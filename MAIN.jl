@@ -1,13 +1,11 @@
 # =============================================================================
 # MAIN.jl — ADMM electricity market with EOM, optional CfD/Pool, and options (AO)
 # =============================================================================
-# Topic: Go-E
-# Author: Kenneth Bruninx
-# Last update: November 2022
+# Topic: ADMM electricity market with EOM, optional CfD/Pool, and options (AO)
+# Author: Milena Tings
+# Last update: March 2026
 #
-# Run modes (see flags below):
-#   • RUN_BETA_SENSITIVITY = true  → one run per (market setup, β); 9 or 27 scenarios from CROSS_TIMESERIES_WITH_FUEL
-#   • Else: single run for one beta/scenario from config (overview_scenarios / overview_sensitivity)
+# Run modes: adjust `beta_values` and `market_setups` below (one run per setup × β).
 # =============================================================================
 
 # Include packages 
@@ -48,7 +46,7 @@ include(joinpath(home_dir,"Source","solve_consumer_agent.jl"))
 include(joinpath(home_dir,"Source","solve_generator_agent.jl"))
 include(joinpath(home_dir,"Source","update_rho.jl"))
 include(joinpath(home_dir,"Source","save_results.jl"))
-include(joinpath(home_dir,"Source","calculate_avg_EOM_price.jl"))
+include(joinpath(home_dir,"Source","auxiliary_funcions.jl"))
 
 
 
@@ -59,8 +57,6 @@ include(joinpath(home_dir,"Source","calculate_avg_EOM_price.jl"))
 USE_CLUSTERED_REPR_DAYS = true
 # Run 9 or 27 scenarios: false = 9 (one per time series), true = 27 (9 × 3 fuel). Built in section 2 below.
 CROSS_TIMESERIES_WITH_FUEL = false
-# Run mode: true = beta sensitivity (all setups × all β); false = single run from config (one beta, one scenario set).
-RUN_BETA_SENSITIVITY = true
 # AO strike (million €/GWh) comes from config (General.λ_AO).
 # Data common to all scenarios data
 if USE_CLUSTERED_REPR_DAYS
@@ -187,289 +183,151 @@ println("Including all required input data: done")
 println("   ")
 
 # ---------------------------------------------------------------------------
-# 4. Beta sensitivity × market setup (RUN_BETA_SENSITIVITY = true)
-#     One simulation per (setup, beta); results under Results/<setup_folder>/
-#      1. EOM only - runs
-#      2. AO - runs
-#      3. CfD - under development
-#      4. Pool - under development
-#      5. CfD_AO - under development
-#      6. Pool_AO - under development
+# 4. Runs: edit `beta_values` and `market_setups` to debug (each setup × each β).
+#    Tuple: (folder_name, CfD_market_active, CfDPool_market_active, AOPool_market_active, AO_bilateral).
 # ---------------------------------------------------------------------------
-beta_values = [1.0, 0.8, 0.6, 0.4, 0.2]
-# (folder name, CfD_market_active, Pool_market_active, AO_market_active). Comment/uncomment setups to run.
+beta_values = [1.0] #, 0.6] #[1.0, 0.8, 0.6, 0.4, 0.2] #
 market_setups = [
-    ("EOM_only", false, false, false),
-    ("AO", false, false, true),
-    #("CfD", true, false, false),
-    #("Pool", false, true, false),
-    #("CfD_AO", true, false, true),
-    #("Pool_AO", false, true, true),
+    ("EOM_only", false, false, false, false),
+    #("AO", false, false, false, true),
+    #("CfD", true, false, false, false),
+    #("AOPool", false, false, true, false),
+    #("CfDPool", false, true, false, false),
+    #("CfD_AO", true, false, false, true),
+    #("CfDPool_AO", false, true, false, true),
+    #("CfD_AOPool", true, false, true, false),
+    #("CfDPool_AOPool", false, true, true, false),
 ]
 
-# ----------  Helper: one (setup, β) run; results under Results/<results_subdir_base>/  ----------
-function _run_one_beta!(beta_val, setup_name, cf, pool, ao, results_subdir_base, strike_for_ao)
-    data = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
-    data["General"]["CfD_market_active"] = cf ? "YES" : "NO"
-    data["General"]["Pool_market_active"] = pool ? "YES" : "NO"
-    data["General"]["AO_market_active"] = ao ? "YES" : "NO"
-    data["General"]["beta"] = beta_val
-    # So that β actually affects the objective (CVaR), force risk ON during beta sensitivity
-    data["General"]["risk"] = "YES"
-    if strike_for_ao !== nothing
-        data["General"]["λ_AO"] = strike_for_ao
-    end
-    for c in keys(data["Consumers"])
-        data["Consumers"][c]["beta"] = beta_val
-    end
-    for g in keys(data["Generators"])
-        data["Generators"][g]["beta"] = beta_val
-    end
-    sens_str = "beta$(replace(string(beta_val), '.' => '_'))"
-    is_risk = uppercase(data["General"]["risk"]) == "YES"
-    CfD_market_active = data["General"]["CfD_market_active"] == "YES"
-    Pool_market_active = data["General"]["Pool_market_active"] == "YES"
-    AO_market_active = data["General"]["AO_market_active"] == "YES"
-    agents = Dict()
-    agents[:Gen] = [id for id in keys(data["Generators"])]
-    agents[:Cons] = [id for id in keys(data["Consumers"])]
-    agents[:all] = union(agents[:Gen], agents[:Cons])
-    agents[:eom] = union(agents[:Gen], agents[:Cons])
-    agents[:GensCfD] = []
-    agents[:GensAO] = []
-    agents[:CfD] = []
-    agents[:AO] = []
-    if CfD_market_active || Pool_market_active
-        agents[:GensCfD] = [id for id in keys(data["Generators"]) if data["Generators"][id]["CfD"] == "YES"]
-        agents[:CfD] = union(agents[:Cons], agents[:GensCfD])
-    end
-    if AO_market_active
-        agents[:GensAO] = [id for id in keys(data["Generators"]) if data["Generators"][id]["AO"] == "YES"]
-        agents[:AO] = union(agents[:Cons], agents[:GensAO])
-    end
-    mdict = Dict(i => Model(optimizer_with_attributes(() -> Gurobi.Optimizer(GUROBI_ENV))) for i in agents[:all])
-    EOM = Dict()
-    CfD = Dict()
-    AO = Dict()
-    CfD["global_AF_dict"] = Dict{String, Array{Float64,3}}()
-    define_EOM_parameters!(EOM, data, ts, repr_days, scenarios)
-    W_matrix = zeros(data["General"]["nReprDays"], length(scenarios))
-    for (scen_idx, scen) in scenarios
-        yr = scen[:year]
-        W_matrix[:, scen_idx] = repr_days[yr][!, :weights]
-    end
-    for m in agents[:Cons]
-        define_common_parameters!(mdict[m], data, ts, agents, repr_days, scenarios, fuel_prices, W_matrix)
-        define_consumer_parameters!(mdict[m], merge(data["General"], data["Consumers"][m]), ts, repr_days, m, scenarios)
-    end
-    for m in agents[:Gen]
-        define_common_parameters!(mdict[m], data, ts, agents, repr_days, scenarios, fuel_prices, W_matrix)
-        define_generator_parameters!(mdict[m], merge(data["General"], data["Generators"][m]), ts, CfD["global_AF_dict"], m, repr_days, scenarios, fuel_prices)
-    end
-    EOM["nAgents"] = length(agents[:eom])
-    CfD["nCfD"] = length(agents[:CfD])
-    AO["nAO"] = length(agents[:AO])
-    for m in agents[:Cons]
-        build_consumer_agent!(mdict[m], CfD["global_AF_dict"], m, data, is_risk, CfD_market_active, Pool_market_active, AO_market_active)
-    end
-    for m in agents[:Gen]
-        if m in agents[:GensCfD] && m in agents[:GensAO]
-            print("The generator should not be in both")
-        elseif m in agents[:GensCfD] && CfD_market_active
-            build_generator_agent_CfD!(mdict[m], m, data, CfD["global_AF_dict"], is_risk, CfD_market_active, Pool_market_active, AO_market_active)
-        elseif m in agents[:GensCfD] && Pool_market_active
-            build_generator_agent_Pool!(mdict[m], m, data, CfD["global_AF_dict"], is_risk, CfD_market_active, Pool_market_active, AO_market_active)
-        elseif m in agents[:GensAO] && AO_market_active
-            build_generator_agent_AO!(mdict[m], m, is_risk)
-        else
-            build_generator_agent_EOM!(mdict[m], is_risk)
-        end
-    end
-    results = Dict()
-    ADMM = Dict()
-    TO = TimerOutput()
-    define_results!(merge(data["General"], data["ADMM"]), results, ADMM, agents, scenarios)
-    diag_stamp = Dates.format(now(), "yyyymmdd_HHMMSS")
-    mkpath(joinpath(home_dir, "Results", results_subdir_base))
-    admm_diag_path = joinpath(home_dir, "Results", results_subdir_base, "ADMM_iteration_diagnostics_$(diag_stamp).csv")
-    if CfD_market_active && AO_market_active
-        ADMM_CfD_AO!(results, ADMM, EOM, mdict, agents, data, TO, PPA, is_risk; diagnostics_path=admm_diag_path)
-    elseif Pool_market_active && AO_market_active
-        ADMM_Pool_AO!(results, ADMM, EOM, mdict, agents, data, TO, PPA, is_risk; diagnostics_path=admm_diag_path)
-    elseif CfD_market_active
-        ADMM_CfD!(results, ADMM, EOM, mdict, agents, data, TO, PPA, is_risk; diagnostics_path=admm_diag_path)
-    elseif Pool_market_active
-        ADMM_Pool!(results, ADMM, EOM, mdict, agents, data, TO, PPA, is_risk; diagnostics_path=admm_diag_path)
-    elseif AO_market_active
-        ADMM_AO!(results, ADMM, EOM, mdict, agents, data, TO, is_risk, W_matrix; diagnostics_path=admm_diag_path)
-    else
-        ADMM_EOM!(results, ADMM, EOM, mdict, agents, data, TO, is_risk; diagnostics_path=admm_diag_path)
-    end
-    ADMM["walltime"] = TimerOutputs.tottime(TO) * 1e-9 / 60
-    save_results(mdict, EOM, ADMM, results, data, agents, sens_str, CfD_market_active, Pool_market_active, AO_market_active, is_risk;
-        results_subdir = results_subdir_base, diagnostics_path = admm_diag_path, strike_price = strike_for_ao)
-    println("        Required iterations: ", ADMM["n_iter"])
-end
-
-# Scenario count: 9 (one per time series) or 27 (9 × 3 fuel), from CROSS_TIMESERIES_WITH_FUEL set above.
 scenario_label = CROSS_TIMESERIES_WITH_FUEL ? "27scen" : "9scen"
 
-if RUN_BETA_SENSITIVITY
-    # One run per (market setup, β). Results under Results/<scenario_label>/<setup_folder>/.
-    for (setup_name, cf, pool, ao) in market_setups
-        data_cfg = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
-        strike_for_ao = ao ? data_cfg["General"]["λ_AO"] : nothing
-        setup_folder = ao ? "AO_strike_$(replace(string(strike_for_ao), '.' => '_'))" : setup_name
-        results_subdir_base = "$(scenario_label)/$(setup_folder)"
-        println("")
-        println("========== $scenario_label / $setup_folder ($setup_name) ==========")
-        for beta_val in beta_values
-            println("  --- beta = $beta_val ---")
-            _run_one_beta!(beta_val, setup_name, cf, pool, ao, results_subdir_base, strike_for_ao)
-        end
-    end
+for setup in market_setups
+    setup_name, cf, pool, ao_pool, ao = setup
+    data_cfg = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
+    strike_for_ao = (ao || ao_pool) ? data_cfg["General"]["λ_AO"] : nothing
+    setup_folder = ao ? "AO_strike_$(replace(string(strike_for_ao), '.' => '_'))" : (ao_pool ? "AOPool" : setup_name)
+    results_subdir_base = "$(scenario_label)/$(setup_folder)"
     println("")
-    println("Beta sensitivity: all runs done.")
-else
-    # ---------------------------------------------------------------------------
-    # 5. Single run from config (when RUN_BETA_SENSITIVITY is false)
-    # ---------------------------------------------------------------------------
-    # Check which market setup is active from config
-    is_risk = uppercase(data["General"]["risk"]) == "YES"
-    CfD_market_active = data["General"]["CfD_market_active"] == "YES"
-    Pool_market_active = data["General"]["Pool_market_active"] == "YES"
-    AO_market_active = data["General"]["AO_market_active"] == "YES"
-
-    ## 2. Initiate models for representative agents 
-    agents = Dict()
-    agents[:Gen] = [id for id in keys(data["Generators"])] 
-    agents[:Cons] = [id for id in keys(data["Consumers"])]
-    agents[:all] = union(agents[:Gen],agents[:Cons]) # all agents in the game  
-    agents[:eom] = union(agents[:Gen],agents[:Cons]) # agents participating in the EOM 
-    agents[:GensCfD] = []
-    agents[:GensAO] = []
-    agents[:CfD] = []
-    agents[:AO] = []
-    if CfD_market_active || Pool_market_active
-        agents[:GensCfD] = [id for id in keys(data["Generators"]) if data["Generators"][id]["CfD"] == "YES"] # agents participating in the CfD market 
-        agents[:CfD] = union(agents[:Cons], agents[:GensCfD]) # agents participating in the CfD market  
-    end
-    if AO_market_active
-        agents[:GensAO] = [id for id in keys(data["Generators"]) if data["Generators"][id]["AO"] == "YES"] # agents participating in the AOs 
-        agents[:AO] = union(agents[:Cons], agents[:GensAO]) # agents participating in the AOs
-    end
-    mdict = Dict(i => Model(optimizer_with_attributes(() -> Gurobi.Optimizer(GUROBI_ENV))) for i in agents[:all])
-
-    println("Gens CfD or Pool: ", agents[:GensCfD])
-    println("Gens AO: ", agents[:GensAO])
-
-
-
-    ## 3. Define parameters for markets and representative agents
-    # Parameters/variables EOM
-    EOM = Dict()
-    CfD = Dict()
-    AO = Dict()
-    CfD["global_AF_dict"] = Dict{String, Array{Float64,3}}() # global AF dict for PPA
-    define_EOM_parameters!(EOM,data,ts, repr_days,scenarios)
-
-    totConsumersaggegation = data["General"]["totConsumersaggegation"]
-
-    # Daily weights - one column per scenario (scenarios = years × fuel, so more columns than nYears)
-    W_matrix = zeros(data["General"]["nReprDays"], length(scenarios))
-    for (scen_idx, scen) in scenarios
-        yr = scen[:year]
-        W_matrix[:, scen_idx] = repr_days[yr][!, :weights]
-    end
-
-    for m in agents[:Cons]
-        define_common_parameters!(mdict[m],data,ts,agents, repr_days, scenarios, fuel_prices, W_matrix)                                  # Parameters common to all agents
-        define_consumer_parameters!(mdict[m], merge(data["General"], data["Consumers"][m]), ts, repr_days, m, scenarios)                        # Consumers
-    end
-    # Generator models
-    for m in agents[:Gen]
-        define_common_parameters!(mdict[m],data,ts,agents, repr_days, scenarios, fuel_prices, W_matrix)                                  # Parameters common to all agents
-        define_generator_parameters!(mdict[m],merge(data["General"],data["Generators"][m]),ts, CfD["global_AF_dict"], m, repr_days, scenarios, fuel_prices)                      # Generators
-    end
-
-    # Calculate number of agents in each market
-    EOM["nAgents"] = length(agents[:eom])
-    CfD["nCfD"] = length(agents[:CfD])
-    AO["nAO"] = length(agents[:AO])
-
-    println("Inititate model, sets and parameters: done")
-    println("   ")
-
-    ## 4. Build models
-
-    for m in agents[:Cons]
-        build_consumer_agent!(mdict[m], CfD["global_AF_dict"], m, data, is_risk, CfD_market_active, Pool_market_active, AO_market_active) #the choice which function to built is inside the consumer function
-    end
-
-    for m in agents[:Gen]
-        #@timeit TO "Solve generator problems" begin
-        if m in agents[:GensCfD] && m in agents[:GensAO]
-            print("The generator should not be in both")
-        elseif m in agents[:GensCfD] && CfD_market_active
-            build_generator_agent_CfD!(mdict[m], m, data, CfD["global_AF_dict"], is_risk, CfD_market_active, Pool_market_active, AO_market_active)
-        elseif m in agents[:GensCfD] && Pool_market_active
-            build_generator_agent_Pool!(mdict[m], m, data, CfD["global_AF_dict"], is_risk, CfD_market_active, Pool_market_active, AO_market_active)
-        elseif m in agents[:GensAO] && AO_market_active
-            build_generator_agent_AO!(mdict[m], m, is_risk)
+    println("========== $scenario_label / $setup_folder ($setup_name) ==========")
+    for beta_val in beta_values
+        println("  --- beta = $beta_val ---")
+        run_data = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
+        run_data["General"]["CfD_market_active"] = cf ? "YES" : "NO"
+        run_data["General"]["CfDPool_market_active"] = pool ? "YES" : "NO"
+        run_data["General"]["AOPool_market_active"] = ao_pool ? "YES" : "NO"
+        run_data["General"]["AO_market_active"] = ao ? "YES" : "NO"
+        run_data["General"]["beta"] = beta_val
+        run_data["General"]["risk"] = "YES"
+        if strike_for_ao !== nothing
+            run_data["General"]["λ_AO"] = strike_for_ao
+        end
+        for c in keys(run_data["Consumers"])
+            run_data["Consumers"][c]["beta"] = beta_val
+        end
+        for g in keys(run_data["Generators"])
+            run_data["Generators"][g]["beta"] = beta_val
+        end
+        sens_str = "beta$(replace(string(beta_val), '.' => '_'))"
+        is_risk = uppercase(run_data["General"]["risk"]) == "YES"
+        CfD_market_active = run_data["General"]["CfD_market_active"] == "YES"
+        CfDPool_market_active = run_data["General"]["CfDPool_market_active"] == "YES"
+        AOPool_market_active = run_data["General"]["AOPool_market_active"] == "YES"
+        AO_market_active = run_data["General"]["AO_market_active"] == "YES"
+        agents = Dict()
+        agents[:Gen] = [id for id in keys(run_data["Generators"])]
+        agents[:Cons] = [id for id in keys(run_data["Consumers"])]
+        agents[:all] = union(agents[:Gen], agents[:Cons])
+        agents[:eom] = union(agents[:Gen], agents[:Cons])
+        agents[:GensCfD] = []
+        agents[:GensAO] = []
+        agents[:CfD] = []
+        agents[:AO] = []
+        if CfD_market_active || CfDPool_market_active
+            agents[:GensCfD] = [id for id in keys(run_data["Generators"]) if run_data["Generators"][id]["CfD"] == "YES"]
+            agents[:CfD] = union(agents[:Cons], agents[:GensCfD])
+        end
+        if AO_market_active || AOPool_market_active
+            agents[:GensAO] = [id for id in keys(run_data["Generators"]) if run_data["Generators"][id]["AO"] == "YES"]
+            agents[:AO] = union(agents[:Cons], agents[:GensAO])
+        end
+        if AOPool_market_active
+            agents[:AOPool] = union(agents[:Cons], agents[:GensAO])
+        end
+        mdict = Dict(i => Model(optimizer_with_attributes(() -> Gurobi.Optimizer(GUROBI_ENV))) for i in agents[:all])
+        EOM = Dict()
+        CfD = Dict()
+        AO = Dict()
+        CfD["global_AF_dict"] = Dict{String, Array{Float64,3}}()
+        define_EOM_parameters!(EOM, run_data, ts, repr_days, scenarios)
+        W_matrix = zeros(run_data["General"]["nReprDays"], length(scenarios))
+        for (scen_idx, scen) in scenarios
+            yr = scen[:year]
+            W_matrix[:, scen_idx] = repr_days[yr][!, :weights]
+        end
+        P = ones(length(scenarios)) / length(scenarios)
+        for m in agents[:Cons]
+            define_common_parameters!(mdict[m], run_data, ts, agents, repr_days, scenarios, fuel_prices, W_matrix, P)
+            define_consumer_parameters!(mdict[m], merge(run_data["General"], run_data["Consumers"][m]), ts, repr_days, m, scenarios)
+        end
+        for m in agents[:Gen]
+            define_common_parameters!(mdict[m], run_data, ts, agents, repr_days, scenarios, fuel_prices, W_matrix, P)
+            define_generator_parameters!(mdict[m], merge(run_data["General"], run_data["Generators"][m]), ts, CfD["global_AF_dict"], m, repr_days, scenarios, fuel_prices)
+        end
+        EOM["nAgents"] = length(agents[:eom])
+        CfD["nCfD"] = length(agents[:CfD])
+        AO["nAO"] = length(agents[:AO])
+        for m in agents[:Cons]
+            build_consumer_agent!(mdict[m], CfD["global_AF_dict"], m, run_data, is_risk, CfD_market_active, CfDPool_market_active, AOPool_market_active, AO_market_active)
+        end
+        for m in agents[:Gen]
+            if m in agents[:GensCfD] && m in agents[:GensAO]
+                print("The generator should not be in both")
+            elseif m in agents[:GensCfD] && CfD_market_active
+                build_generator_agent_CfD!(mdict[m], m, run_data, CfD["global_AF_dict"], is_risk, CfD_market_active, CfDPool_market_active, AOPool_market_active, AO_market_active)
+            elseif m in agents[:GensCfD] && CfDPool_market_active
+                build_generator_agent_CfDPool!(mdict[m], m, run_data, CfD["global_AF_dict"], is_risk, CfD_market_active, CfDPool_market_active, AOPool_market_active, AO_market_active)
+            elseif m in agents[:GensAO] && AOPool_market_active
+                build_generator_agent_AOPool!(mdict[m], m, run_data, CfD["global_AF_dict"], is_risk, CfD_market_active, CfDPool_market_active, AOPool_market_active, AO_market_active)
+            elseif m in agents[:GensAO] && AO_market_active
+                build_generator_agent_AO!(mdict[m], m, is_risk)
+            else
+                build_generator_agent_EOM!(mdict[m], is_risk)
+            end
+        end
+        results = Dict()
+        ADMM = Dict()
+        TO = TimerOutput()
+        define_results!(merge(run_data["General"], run_data["ADMM"]), results, ADMM, agents, scenarios)
+        diag_stamp = Dates.format(now(), "yyyymmdd_HHMMSS")
+        mkpath(joinpath(home_dir, "Results", results_subdir_base))
+        admm_diag_path = joinpath(home_dir, "Results", results_subdir_base, "ADMM_iteration_diagnostics_$(diag_stamp).csv")
+        if CfD_market_active && AO_market_active
+            ADMM_CfD_AO!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk; diagnostics_path=admm_diag_path)
+        elseif CfDPool_market_active && AO_market_active
+            ADMM_CfDPool_AO!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk; diagnostics_path=admm_diag_path)
+        elseif CfD_market_active && AOPool_market_active
+            ADMM_CfD_AOPool!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk; diagnostics_path=admm_diag_path)
+        elseif CfDPool_market_active && AOPool_market_active
+            ADMM_CfDPool_AOPool!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk; diagnostics_path=admm_diag_path)
+        elseif CfD_market_active
+            ADMM_CfD!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk; diagnostics_path=admm_diag_path)
+        elseif CfDPool_market_active
+            ADMM_CfDPool!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk; diagnostics_path=admm_diag_path)
+        elseif AO_market_active
+            ADMM_AO!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk, W_matrix; diagnostics_path=admm_diag_path)
+        elseif AOPool_market_active
+            ADMM_AOPool!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk; diagnostics_path=admm_diag_path)
         else
-            build_generator_agent_EOM!(mdict[m], is_risk)       
-        end   
-        #end
+            ADMM_EOM!(results, ADMM, EOM, mdict, agents, run_data, TO, is_risk; diagnostics_path=admm_diag_path)
+        end
+        ADMM["walltime"] = TimerOutputs.tottime(TO) * 1e-9 / 60
+        save_results(mdict, EOM, ADMM, results, run_data, agents, sens_str, CfD_market_active, CfDPool_market_active, AOPool_market_active, AO_market_active, is_risk;
+            results_subdir = results_subdir_base, diagnostics_path = admm_diag_path, strike_price = strike_for_ao)
+        println("        Required iterations: ", ADMM["n_iter"])
     end
-
-    println("Build model: done")
-    println("   ")
-
-    ## 5. ADMM proces to calculate equilibrium
-    println("Find equilibrium solution...")
-    println("   ")
-    println("(Progress indicators on primal residuals, relative to tolerance: <1 indicates convergence)")
-    println("   ")
-
-    results = Dict()
-    ADMM = Dict()
-    TO = TimerOutput()
-
-    define_results!(merge(data["General"],data["ADMM"]),results,ADMM,agents,scenarios)           # initialize structure of results, only those that will be stored in each iteration
-    # Diagnostics CSV updated every iteration (survives crashes); timestamp so runs don't overwrite
-    diag_stamp = Dates.format(now(), "yyyymmdd_HHMMSS")
-    admm_diag_path = joinpath(home_dir, "Results", "ADMM_iteration_diagnostics_$(diag_stamp).csv")
-    #call the right ADMM function 
-    if CfD_market_active && AO_market_active
-        ADMM_CfD_AO!(results,ADMM,EOM,mdict,agents,data,TO,PPA, is_risk; diagnostics_path=admm_diag_path)                 # calculate equilibrium 
-    elseif Pool_market_active && AO_market_active
-        ADMM_Pool_AO!(results,ADMM,EOM,mdict,agents,data,TO,PPA, is_risk; diagnostics_path=admm_diag_path)                 # calculate equilibrium 
-    elseif CfD_market_active 
-        ADMM_CfD!(results,ADMM,EOM,mdict,agents,data,TO,PPA, is_risk; diagnostics_path=admm_diag_path)                 # calculate equilibrium 
-    elseif Pool_market_active
-        ADMM_Pool!(results,ADMM,EOM,mdict,agents,data,TO,PPA, is_risk; diagnostics_path=admm_diag_path)                 # calculate equilibrium 
-    elseif AO_market_active
-        ADMM_AO!(results,ADMM,EOM,mdict,agents,data,TO, is_risk, W_matrix; diagnostics_path=admm_diag_path)
-    else
-        ADMM_EOM!(results,ADMM,EOM,mdict,agents,data,TO, is_risk; diagnostics_path=admm_diag_path)                 # calculate equilibrium 
-    end
-    ADMM["walltime"] =  TimerOutputs.tottime(TO)*10^-9/60                              # wall time 
-
-    println(string("Done!"))
-    println(string("        "))
-    println(string("Required iterations: ",ADMM["n_iter"]))
-    println(string("        "))
-    println(string("RP EOM: ",  ADMM["Residuals"]["Primal"]["EOM"][end], " -- Tolerance: ",ADMM["Tolerance"]["EOM"]))
-    println(string("RD EOM: ",  ADMM["Residuals"]["Dual"]["EOM"][end], " -- Tolerance: ",ADMM["Tolerance"]["EOM"]))
-    println(string("        "))
-    ## 6. Postprocessing and save results 
-    save_results(mdict,EOM,ADMM,results,data,agents, CfD_market_active, Pool_market_active, AO_market_active, is_risk; diagnostics_path = admm_diag_path) 
-
-    println("Postprocessing & save results: done")
-end # end if RUN_BETA_SENSITIVITY
+end
+println("")
+println("All market runs finished.")
 println("   ")
-
-# end # end loop over sensititivity
-# end # end for loop over scenarios
 
 println(string("##############################################################################################"))

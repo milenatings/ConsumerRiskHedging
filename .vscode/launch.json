@@ -1,0 +1,18 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Postprocess results",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/postprocess_results.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true,
+      "env": {
+        "COPY_ADMM_HOME": "${workspaceFolder}",
+        "RESULTS_BASE_SUBDIR": "9scen"
+      }
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+setup;setup_label;beta;generator;generator_label;installed_capacity_mw
+social_planner;Social planner;1.0;Baseload;Baseload;2117.2135867974207
+social_planner;Social planner;1.0;MidMerit;MidMerit;124.19401867148596
+social_planner;Social planner;1.0;Peak;Peak;363.3622746350725
+social_planner;Social planner;1.0;WindOnshore;Wind;0.0003647309350487
+social_planner;Social planner;1.0;SolarCommercial;Solar;0.0008364134053287
+social_planner;Social planner;0.8;Baseload;Baseload;2117.505810124791
+social_planner;Social planner;0.8;MidMerit;MidMerit;132.902244029946
+social_planner;Social planner;0.8;Peak;Peak;326.9852986855301
+social_planner;Social planner;0.8;WindOnshore;Wind;0.0004883949427166
+social_planner;Social planner;0.8;SolarCommercial;Solar;0.0034453770191433
+social_planner;Social planner;0.6;Baseload;Baseload;2117.145109586998
+social_planner;Social planner;0.6;MidMerit;MidMerit;135.17568873044422
+social_planner;Social planner;0.6;Peak;Peak;303.3682765944792
+social_planner;Social planner;0.6;WindOnshore;Wind;0.0003499193797645
+social_planner;Social planner;0.6;SolarCommercial;Solar;0.004909738788637
+social_planner;Social planner;0.4;Baseload;Baseload;2117.7404576809085
+social_planner;Social planner;0.4;MidMerit;MidMerit;155.67684844309795
+social_planner;Social planner;0.4;Peak;Peak;288.0854432492549
+social_planner;Social planner;0.4;WindOnshore;Wind;2.736348347693618e-05
+social_planner;Social planner;0.4;SolarCommercial;Solar;0.0004061054951126
+social_planner;Social planner;0.2;Baseload;Baseload;2107.778758498296
+social_planner;Social planner;0.2;MidMerit;MidMerit;161.68581848907698
+social_planner;Social planner;0.2;Peak;Peak;246.5234923057775
+social_planner;Social planner;0.2;WindOnshore;Wind;151.6089952485856
+social_planner;Social planner;0.2;SolarCommercial;Solar;1480.534786471465

@@ -1,0 +1,10 @@
+{
+  // Use the project venv when you run Python from Cursor (Run button, debugger, terminal).
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
+  "python.terminal.activateEnvironment": true,
+  "python.analysis.extraPaths": ["${workspaceFolder}"],
+  "terminal.integrated.cwd": "${workspaceFolder}",
+  "cursorpyright.analysis.extraPaths": [
+    "${workspaceFolder}"
+  ]
+}

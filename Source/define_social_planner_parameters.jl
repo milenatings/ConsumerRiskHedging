@@ -5,13 +5,13 @@ function annuity(rate, years, Inst_cost)
 end
 
 """
-    define_social_planner_parameters!(mod, data, ts, agents, scenario_overview_row, repr_days, scenarios, fuel_prices, W_matrix, global_AF_dict)
+    define_social_planner_parameters!(mod, data, ts, agents, repr_days, scenarios, fuel_prices, W_matrix, global_AF_dict)
 
 Fill the single social planner model with sets and per-consumer / per-generator data.
 Uses the same scenario structure as the rest of the project (scenarios = years × fuel).
-No contract markets (CfD, Pool, AO, PPA).
+No contract markets (CfD, Pool, AO).
 """
-function define_social_planner_parameters!(mod::Model, data::Dict, ts::Dict, agents::Dict, scenario_overview_row::DataFrameRow, repr_days::Dict, scenarios::Dict, fuel_prices::DataFrame, W_matrix::AbstractMatrix, global_AF_dict::Dict)
+function define_social_planner_parameters!(mod::Model, data::Dict, ts::Dict, agents::Dict, repr_days::Dict, scenarios::Dict, fuel_prices::DataFrame, W_matrix::AbstractMatrix, global_AF_dict::Dict)
     mod.ext[:sets] = Dict()
     mod.ext[:parameters] = Dict()
     mod.ext[:planner] = Dict()
@@ -59,7 +59,8 @@ function define_social_planner_parameters!(mod::Model, data::Dict, ts::Dict, age
                 for (jh_idx, jh) in enumerate(JH)
                     row = round(Int, length(JH) * (repr_days[year_idx][!, :periods][jd] - 1) + jh)
                     demand_col = Symbol(cdata["D"])
-                    base_demand = ts[year_idx][row, demand_col] / 1000
+                    # Keep units consistent with define_consumer_parameters!: convert kWh to GWh
+                    base_demand = ts[year_idx][row, demand_col] / 1_000_000
                     d_ela[jh_idx, jd_idx, jy_idx] = cdata["totConsumers"] * cdata["Share"] * base_demand * cdata["share_ela"]
                     d_voll[jh_idx, jd_idx, jy_idx] = cdata["totConsumers"] * cdata["Share"] * base_demand * (1 - cdata["share_ela"])
                     pv_col = Symbol(cdata["PV_AF"])

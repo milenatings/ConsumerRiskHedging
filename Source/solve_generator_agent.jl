@@ -3,7 +3,6 @@ function solve_generator_agent_EOM!(mod::Model, gen_name::String, is_risk::Bool)
     JH        = mod.ext[:sets][:JH]
     JD = mod.ext[:sets][:JD]   # representative days
     JY = mod.ext[:sets][:JY]   # years/scenarios
-    fuel_prices = mod.ext[:sets][:fuel_prices]
 
     g   = mod.ext[:variables][:g]
     cap = mod.ext[:variables][:cap]
@@ -81,9 +80,9 @@ function solve_generator_agent_EOM!(mod::Model, gen_name::String, is_risk::Bool)
         #println("α value: ", value(mod.ext[:variables][:α])) 
         #println("u values: ", [value(mod.ext[:variables][:u][jy]) for jy in JY])
         println("profit values EOM: ", [value(profit_EOM[jy]) for jy in JY])
-        #println("profit values PPA: ", [value(profit_PPA[jy]) for jy in JY])
+        #println("profit values contract: ", [value(profit_contract[jy]) for jy in JY])
         #println("Penalty EOM", penalty_EOM)
-        #println("Penalty PPA", penalty_PPA)
+        #println("Penalty contract", penalty_contract)
     else 
         @warn "No primal: don't call value() — inspect variable bounds." 
         for v in [mod.ext[:variables][:α], first(mod.ext[:variables][:g])] 
@@ -94,13 +93,14 @@ function solve_generator_agent_EOM!(mod::Model, gen_name::String, is_risk::Bool)
     return mod
 end
 
-function solve_generator_agent_CfD!(mod::Model, gen_name::String, is_risk::Bool, PPA_market_active::Bool)
-
+function solve_generator_agent_CfD!(mod::Model, gen_name::String, is_risk::Bool)
     JH        = mod.ext[:sets][:JH]
     JD = mod.ext[:sets][:JD]   # representative days
     JY = mod.ext[:sets][:JY]   # years/scenarios
-    PPA_PAIRS = mod.ext[:sets][:PPA_PAIRS]
-    fuel_prices = mod.ext[:sets][:fuel_prices]
+
+    CfD_PAIRS = mod.ext[:sets][:CfD_PAIRS]
+    local_CfD_PAIRS = [(c, g) for (c, g) in CfD_PAIRS if g == gen_name]
+
 
     g   = mod.ext[:variables][:g]
     cap = mod.ext[:variables][:cap]
@@ -108,17 +108,125 @@ function solve_generator_agent_CfD!(mod::Model, gen_name::String, is_risk::Bool,
     # --- Parameters ---
     A      = mod.ext[:parameters][:A]
     B      = mod.ext[:parameters][:B]  
-    IC     = mod.ext[:parameters][:IC]
+    IC     = mod.ext[:parameters][:IC] 
     λ_EOM       = mod.ext[:parameters][:λ_EOM] 
-    g_bar       = mod.ext[:parameters][:g_bar]  
+    g_bar       = mod.ext[:parameters][:g_bar] 
+    g_bar_CfD    = mod.ext[:parameters][:g_bar_CfD] 
     ρ_EOM       = mod.ext[:parameters][:ρ_EOM] 
+    ρ_CfD        = mod.ext[:parameters][:ρ_CfD] 
     AF     = mod.ext[:timeseries][:AF]
     C      = mod.ext[:parameters][:C]  
     P           = mod.ext[:parameters][:P] # probability of each scenario 
     W           = mod.ext[:parameters][:W] # weights for representative days [jd, jy]   
 
-    is_ppa  = mod.ext[:parameters][:is_PPA]
+    CfD_AF = mod.ext[:timeseries][:CfD_AF]
+    CfD_strike_price = mod.ext[:parameters][:CfD_strike_price]
+
+     # Start objective terms
+    profit_EOM = mod.ext[:expressions][:profit_EOM] = @expression(mod, [jy = JY], 
+        - sum(W[jd, jy] * A[1]/2 * g[jh, jd, jy]^2 for jh in JH, jd in JD)
+        - sum(W[jd, jy] * B[jy] * g[jh, jd, jy] for jh in JH, jd in JD)
+        - IC * cap
+        + sum(W[jd, jy] * λ_EOM[jh, jd, jy] * g[jh, jd, jy] for jh in JH, jd in JD)
+    )
+    #penalty_EOM = mod.ext[:expressions][:penalty_EOM] = @expression(mod,  sum(ρ_EOM/2 * W[jd, jy] * (g[jh, jd, jy] - g_bar[jh, jd, jy])^2 for jh in JH, jd in JD, jy in JY))
+    penalty_EOM = mod.ext[:expressions][:penalty_EOM] = @expression(mod, ρ_EOM/2 * (sum(W[jd, jy] * g[jh, jd, jy]^2 for jh in JH, jd in JD, jy in JY) - 2 * sum(W[jd, jy] * g[jh, jd, jy]* g_bar[jh, jd, jy] for jh in JH, jd in JD, jy in JY )))
+
+    D_CfD      = mod.ext[:variables][:D_CfD]
+    profit_CfD = mod.ext[:expressions][:profitCfDutility] = @expression(mod, [jy = JY], sum(W[jd, jy] * ((CfD_strike_price[(c, g)] - λ_EOM[jh, jd, jy]) * D_CfD[(c, g)] * CfD_AF[(c, g)][jh, jd, jy]) for jh in JH, jd in JD, (c, g) in local_CfD_PAIRS))
+    penalty_CfD = mod.ext[:expressions][:penalty_CfD] = @expression(mod, sum(ρ_CfD[(c, g)]/2 * (D_CfD[(c, g)] - g_bar_CfD[(c, g)])^2 for (c, g) in local_CfD_PAIRS))
+
+
+    if is_risk
+        γ           = mod.ext[:parameters][:γ] # weight of expected revenues and CVAR
+        β           = mod.ext[:parameters][:β] # risk aversion parametrization
+
+        # Risk-related variables and expressions
+        α = mod.ext[:variables][:α]
+        u = mod.ext[:variables][:u]
+
+        CVAR = mod.ext[:expressions][:CVAR] = @expression(mod,
+            α - ((1/β) * sum(P[jy] * u[jy] for jy in JY))
+        )
+
+        # Objective with risk aversion
+        mod.ext[:objective] = @objective(mod, Max,
+            γ * sum(P[jy] * (profit_EOM[jy] + profit_CfD[jy]) for jy in JY) +  (1 - γ) * CVAR
+            - penalty_EOM
+            - penalty_CfD
+        )
+        if γ < 1
+            for jy in JY
+                delete(mod, mod.ext[:constraints][:VAR_threshold][jy])
+            end
+            
+            # CVAR constraint
+            mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
+            α - (profit_EOM[jy] + profit_CfD[jy]) <= u[jy])
+        end
+
+    else
+        # Objective without risk aversion
+        mod.ext[:objective] = @objective(mod, Max,
+            sum(P[jy] * (profit_EOM[jy] + profit_CfD[jy])  for jy in JY)
+            - penalty_EOM
+            - penalty_CfD
+        )
+    end
+ 
     
+    optimize!(mod)
+    #=
+    println("Termination status Generator: ", gen_name, termination_status(mod))
+    println("Primal status: ", primal_status(mod))
+    println("Dual status: ", dual_status(mod))
+    try 
+        obj = objective_value(mod) 
+        println("Objective value: ", obj) 
+    catch e 
+        @warn "objective_value not available: $e" 
+    end 
+    if primal_status(mod) == MOI.FEASIBLE_POINT || termination_status(mod) in (MOI.OPTIMAL, MOI.LOCALLY_SOLVED)
+        #println("α value: ", value(mod.ext[:variables][:α])) 
+        #println("u values: ", [value(mod.ext[:variables][:u][jy]) for jy in JY])
+        println("profit values EOM: ", [value(profit_EOM[jy]) for jy in JY])
+        #println("profit values contract: ", [value(profit_contract[jy]) for jy in JY])
+        #println("Penalty EOM", penalty_EOM)
+        #println("Penalty contract", penalty_contract)
+    else 
+        @warn "No primal: don't call value() — inspect variable bounds." 
+        for v in [mod.ext[:variables][:α], first(mod.ext[:variables][:g])] 
+            println("Variable bounds for $(v): ", JuMP.lower_bound(v), " to ", JuMP.upper_bound(v)) 
+        end 
+    end
+=#
+    return mod
+end
+
+
+function solve_generator_agent_CfDPool!(mod::Model, gen_name::String, is_risk::Bool)
+    JH = mod.ext[:sets][:JH]
+    JD = mod.ext[:sets][:JD]   # representative days
+    JY = mod.ext[:sets][:JY]   # years/scenarios
+
+    g   = mod.ext[:variables][:g]
+    cap = mod.ext[:variables][:cap]
+
+    # --- Parameters ---
+    A      = mod.ext[:parameters][:A]
+    B      = mod.ext[:parameters][:B]  
+    IC     = mod.ext[:parameters][:IC] 
+    λ_EOM       = mod.ext[:parameters][:λ_EOM] 
+    CfDPool_strike_price = mod.ext[:parameters][:CfDPool_strike_price]
+    g_bar       = mod.ext[:parameters][:g_bar] 
+    g_bar_CfDPool    = mod.ext[:parameters][:g_bar_CfDPool] 
+    ρ_EOM       = mod.ext[:parameters][:ρ_EOM] 
+    ρ_CfDPool        = mod.ext[:parameters][:ρ_CfDPool] 
+    AF     = mod.ext[:timeseries][:AF]
+    C      = mod.ext[:parameters][:C]  
+    P           = mod.ext[:parameters][:P] # probability of each scenario 
+    W           = mod.ext[:parameters][:W] # weights for representative days [jd, jy]   
+
     
      # Start objective terms
     profit_EOM = mod.ext[:expressions][:profit_EOM] = @expression(mod, [jy = JY], 
@@ -130,100 +238,48 @@ function solve_generator_agent_CfD!(mod::Model, gen_name::String, is_risk::Bool,
     #penalty_EOM = mod.ext[:expressions][:penalty_EOM] = @expression(mod,  sum(ρ_EOM/2 * W[jd, jy] * (g[jh, jd, jy] - g_bar[jh, jd, jy])^2 for jh in JH, jd in JD, jy in JY))
     penalty_EOM = mod.ext[:expressions][:penalty_EOM] = @expression(mod, ρ_EOM/2 * (sum(W[jd, jy] * g[jh, jd, jy]^2 for jh in JH, jd in JD, jy in JY) - 2 * sum(W[jd, jy] * g[jh, jd, jy]* g_bar[jh, jd, jy] for jh in JH, jd in JD, jy in JY )))
 
-    if is_ppa && PPA_market_active
-     # Filter PPA pairs relevant to this generator
-        local_pairs = [(c, gname) for (c, gname) in PPA_PAIRS if gname == gen_name]
+    D_CfDPool      = mod.ext[:variables][:D_CfDPool]
+    profit_CfDPool = mod.ext[:expressions][:profitCfDPoolutility] = @expression(mod, [jy = JY], sum(W[jd, jy] * ((CfDPool_strike_price - λ_EOM[jh, jd, jy]) * D_CfDPool * AF[jh, jd, jy]) for jh in JH, jd in JD))
+    af_gen_norm_sq = sum(AF[jh, jd, jy]^2 for jh in JH, jd in JD, jy in JY)
+    af_gen_dot_gbar = sum(AF[jh, jd, jy] * g_bar_CfDPool[jh, jd, jy] for jh in JH, jd in JD, jy in JY)
+    penalty_CfDPool = mod.ext[:expressions][:penalty_CfDPool] = @expression(mod, ρ_CfDPool/2 * (af_gen_norm_sq * D_CfDPool^2 - 2 * D_CfDPool * af_gen_dot_gbar))
 
-        # Build PPA_AF dictionary
-        PPA_AF = mod.ext[:timeseries][:PPA_AF]
 
-        # Extract PPA parameters
-        λ_PPA     = mod.ext[:parameters][:λ_PPA]
-        g_bar_PPA = mod.ext[:parameters][:g_bar_PPA]
-        ρ_PPA     = mod.ext[:parameters][:ρ_PPA]
+    if is_risk
+        γ           = mod.ext[:parameters][:γ] # weight of expected revenues and CVAR
+        β           = mod.ext[:parameters][:β] # risk aversion parametrization
 
-        S = mod.ext[:parameters][:S]
+        # Risk-related variables and expressions
+        α = mod.ext[:variables][:α]
+        u = mod.ext[:variables][:u]
 
-        # PPA variables
-        D_PPA = mod.ext[:variables][:D_PPA]
-        # PPA contributions to objective
-        profit_PPA = mod.ext[:expressions][:profit_PPA] = @expression(mod, [jy = JY],
-            + sum(W[jd, jy] *λ_PPA[c, gname] * D_PPA[(c, gname)] * PPA_AF[(c, gname)][jh, jd, jy]
-                  for jh in JH, jd in JD, (c, gname) in local_pairs)
+        CVAR = mod.ext[:expressions][:CVAR] = @expression(mod,
+            α - ((1/β) * sum(P[jy] * u[jy] for jy in JY))
         )
-        penalty_PPA = mod.ext[:expressions][:penalty_PPA] = @expression(mod, sum(ρ_PPA[(c, gname)]/2 * (D_PPA[(c, gname)] * S[(c, gname)] - g_bar_PPA[(c, gname)])^2 for (c, gname) in local_pairs))
 
-        if is_risk
-            γ           = mod.ext[:parameters][:γ] # weight of expected revenues and CVAR
-            β           = mod.ext[:parameters][:β] # risk aversion parametrization
-    
-            # Risk-related variables and expressions
-            α = mod.ext[:variables][:α]
-            u = mod.ext[:variables][:u]
-
-            CVAR = mod.ext[:expressions][:CVAR] = @expression(mod,
-                α - ((1/β) * sum(P[jy] * u[jy] for jy in JY))
-            )
-
-            # Objective with risk aversion
-            mod.ext[:objective] = @objective(mod, Max,
-                γ * sum(P[jy] * (profit_EOM[jy] + profit_PPA[jy]) for jy in JY) +  (1 - γ) * CVAR
-                - penalty_EOM
-                - penalty_PPA
-            )
-            if γ < 1
-                for jy in JY
-                    delete(mod, mod.ext[:constraints][:VAR_threshold][jy])
-                end
-                
-                # CVAR constraint
-                mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
-                α - (profit_EOM[jy] + profit_PPA[jy]) <= u[jy])
-            end
-
-        else
-            # Objective without risk aversion
-            mod.ext[:objective] = @objective(mod, Max,
-                sum(P[jy] * (profit_EOM[jy] + profit_PPA[jy])  for jy in JY)
-                - penalty_EOM
-                - penalty_PPA
-            )
-        end
-    else #Conventional generator without PPA
-        if is_risk
-            γ           = mod.ext[:parameters][:γ] # weight of expected revenues and CVAR
-            β           = mod.ext[:parameters][:β] # risk aversion parametrization
-
-            # Risk-related variables and expressions
-            α = mod.ext[:variables][:α]
-            u = mod.ext[:variables][:u]
-
-            CVAR = mod.ext[:expressions][:CVAR] = @expression(mod,
-                α - ((1/β) * sum(P[jy] * u[jy] for jy in JY))
-            )
-
-            # Objective with risk aversion
-            mod.ext[:objective] = @objective(mod, Max,
-                γ * sum(P[jy] * profit_EOM[jy] for jy in JY) + (1 - γ) * CVAR
-                - penalty_EOM
-            )
-            if γ < 1
-                for jy in JY
-                    delete(mod, mod.ext[:constraints][:VAR_threshold][jy])
-                end
-                    
-                # CVAR constraint
-                mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
-                α - profit_EOM[jy] <= u[jy] )
+        # Objective with risk aversion
+        mod.ext[:objective] = @objective(mod, Max,
+            γ * sum(P[jy] * (profit_EOM[jy] + profit_CfDPool[jy]) for jy in JY) +  (1 - γ) * CVAR
+            - penalty_EOM
+            - penalty_CfDPool
+        )
+        if γ < 1
+            for jy in JY
+                delete(mod, mod.ext[:constraints][:VAR_threshold][jy])
             end
             
-        else
-            # Objective without risk aversion
-            mod.ext[:objective] = @objective(mod, Max,
-                sum(P[jy] * profit_EOM[jy] for jy in JY)
-                - penalty_EOM
-            )
+            # CVAR constraint
+            mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
+            α - (profit_EOM[jy] + profit_CfDPool[jy]) <= u[jy])
         end
+
+    else
+        # Objective without risk aversion
+        mod.ext[:objective] = @objective(mod, Max,
+            sum(P[jy] * (profit_EOM[jy] + profit_CfDPool[jy])  for jy in JY)
+            - penalty_EOM
+            - penalty_CfDPool
+        )
     end
     
     optimize!(mod)
@@ -241,9 +297,9 @@ function solve_generator_agent_CfD!(mod::Model, gen_name::String, is_risk::Bool,
         #println("α value: ", value(mod.ext[:variables][:α])) 
         #println("u values: ", [value(mod.ext[:variables][:u][jy]) for jy in JY])
         println("profit values EOM: ", [value(profit_EOM[jy]) for jy in JY])
-        #println("profit values PPA: ", [value(profit_PPA[jy]) for jy in JY])
+        #println("profit values contract: ", [value(profit_contract[jy]) for jy in JY])
         #println("Penalty EOM", penalty_EOM)
-        #println("Penalty PPA", penalty_PPA)
+        #println("Penalty contract", penalty_contract)
     else 
         @warn "No primal: don't call value() — inspect variable bounds." 
         for v in [mod.ext[:variables][:α], first(mod.ext[:variables][:g])] 
@@ -255,163 +311,74 @@ function solve_generator_agent_CfD!(mod::Model, gen_name::String, is_risk::Bool,
 end
 
 
-function solve_generator_agent_Pool!(mod::Model, gen_name::String, is_risk::Bool, PPA_market_active::Bool)
-
-    JH        = mod.ext[:sets][:JH]
-    JD = mod.ext[:sets][:JD]   # representative days
-    JY = mod.ext[:sets][:JY]   # years/scenarios
-    PPA_PAIRS = mod.ext[:sets][:PPA_PAIRS]
-    fuel_prices = mod.ext[:sets][:fuel_prices]
+function solve_generator_agent_AOPool!(mod::Model, gen_name::String, is_risk::Bool)
+    JH = mod.ext[:sets][:JH]
+    JD = mod.ext[:sets][:JD]
+    JY = mod.ext[:sets][:JY]
 
     g   = mod.ext[:variables][:g]
     cap = mod.ext[:variables][:cap]
 
-    # --- Parameters ---
     A      = mod.ext[:parameters][:A]
-    B      = mod.ext[:parameters][:B]  
+    B      = mod.ext[:parameters][:B]
     IC     = mod.ext[:parameters][:IC]
-    λ_EOM       = mod.ext[:parameters][:λ_EOM] 
-    g_bar       = mod.ext[:parameters][:g_bar]  
-    ρ_EOM       = mod.ext[:parameters][:ρ_EOM] 
+    λ_EOM       = mod.ext[:parameters][:λ_EOM]
+    λ_AO        = mod.ext[:parameters][:λ_AO]
+    prem_g      = mod.ext[:parameters][:AOPool_premium_generators][gen_name]
+    g_bar       = mod.ext[:parameters][:g_bar]
+    g_bar_AOPool = mod.ext[:parameters][:g_bar_AOPool]
+    ρ_EOM       = mod.ext[:parameters][:ρ_EOM]
+    ρ_AOPool    = mod.ext[:parameters][:ρ_AOPool]
     AF     = mod.ext[:timeseries][:AF]
-    C      = mod.ext[:parameters][:C]  
-    P           = mod.ext[:parameters][:P] # probability of each scenario 
-    W           = mod.ext[:parameters][:W] # weights for representative days [jd, jy]   
+    C      = mod.ext[:parameters][:C]
+    P           = mod.ext[:parameters][:P]
+    W           = mod.ext[:parameters][:W]
 
-    is_ppa  = mod.ext[:parameters][:is_PPA]
-    
-    
-     # Start objective terms
-    profit_EOM = mod.ext[:expressions][:profit_EOM] = @expression(mod, [jy = JY], 
+    profit_EOM = mod.ext[:expressions][:profit_EOM] = @expression(mod, [jy = JY],
         - sum(W[jd, jy] * A[1]/2 * g[jh, jd, jy]^2 for jh in JH, jd in JD)
         - sum(W[jd, jy] * B[jy] * g[jh, jd, jy] for jh in JH, jd in JD)
         - IC * cap
         + sum(W[jd, jy] * λ_EOM[jh, jd, jy] * g[jh, jd, jy] for jh in JH, jd in JD)
     )
-    #penalty_EOM = mod.ext[:expressions][:penalty_EOM] = @expression(mod,  sum(ρ_EOM/2 * W[jd, jy] * (g[jh, jd, jy] - g_bar[jh, jd, jy])^2 for jh in JH, jd in JD, jy in JY))
     penalty_EOM = mod.ext[:expressions][:penalty_EOM] = @expression(mod, ρ_EOM/2 * (sum(W[jd, jy] * g[jh, jd, jy]^2 for jh in JH, jd in JD, jy in JY) - 2 * sum(W[jd, jy] * g[jh, jd, jy]* g_bar[jh, jd, jy] for jh in JH, jd in JD, jy in JY )))
 
-    if is_ppa && PPA_market_active
-     # Filter PPA pairs relevant to this generator
-        local_pairs = [(c, gname) for (c, gname) in PPA_PAIRS if gname == gen_name]
+    D_AOPool      = mod.ext[:variables][:D_AOPool]
+    AO_payoff_jy = [sum(W[jd,jy] * max(λ_EOM[jh,jd,jy] - λ_AO, 0.0) for jh in JH, jd in JD) / sum(W[jd,jy] for jd in JD) for jy in JY]
+    profit_AOPool = mod.ext[:expressions][:profit_AOPool_gen] = @expression(mod, [jy = JY],
+        AO_payoff_jy[jy] * (-D_AOPool)
+        + prem_g * D_AOPool
+    )
+    penalty_AOPool = mod.ext[:expressions][:penalty_AOPool_gen] = @expression(mod, ρ_AOPool/2 * (D_AOPool - g_bar_AOPool)^2)
 
-        # Build PPA_AF dictionary
-        PPA_AF = mod.ext[:timeseries][:PPA_AF]
-
-        # Extract PPA parameters
-        λ_PPA     = mod.ext[:parameters][:λ_PPA]
-        g_bar_PPA = mod.ext[:parameters][:g_bar_PPA]
-        ρ_PPA     = mod.ext[:parameters][:ρ_PPA]
-
-        S = mod.ext[:parameters][:S]
-
-        # PPA variables
-        D_PPA = mod.ext[:variables][:D_PPA]
-        # PPA contributions to objective
-        profit_PPA = mod.ext[:expressions][:profit_PPA] = @expression(mod, [jy = JY],
-            + sum(W[jd, jy] *λ_PPA[c, gname] * D_PPA[(c, gname)] * PPA_AF[(c, gname)][jh, jd, jy]
-                  for jh in JH, jd in JD, (c, gname) in local_pairs)
+    if is_risk
+        γ           = mod.ext[:parameters][:γ]
+        β           = mod.ext[:parameters][:β]
+        α = mod.ext[:variables][:α]
+        u = mod.ext[:variables][:u]
+        CVAR = mod.ext[:expressions][:CVAR] = @expression(mod,
+            α - ((1/β) * sum(P[jy] * u[jy] for jy in JY))
         )
-        penalty_PPA = mod.ext[:expressions][:penalty_PPA] = @expression(mod, sum(ρ_PPA[(c, gname)]/2 * (D_PPA[(c, gname)] * S[(c, gname)] - g_bar_PPA[(c, gname)])^2 for (c, gname) in local_pairs))
-
-        if is_risk
-            γ           = mod.ext[:parameters][:γ] # weight of expected revenues and CVAR
-            β           = mod.ext[:parameters][:β] # risk aversion parametrization
-    
-            # Risk-related variables and expressions
-            α = mod.ext[:variables][:α]
-            u = mod.ext[:variables][:u]
-
-            CVAR = mod.ext[:expressions][:CVAR] = @expression(mod,
-                α - ((1/β) * sum(P[jy] * u[jy] for jy in JY))
-            )
-
-            # Objective with risk aversion
-            mod.ext[:objective] = @objective(mod, Max,
-                γ * sum(P[jy] * (profit_EOM[jy] + profit_PPA[jy]) for jy in JY) +  (1 - γ) * CVAR
-                - penalty_EOM
-                - penalty_PPA
-            )
-            if γ < 1
-                for jy in JY
-                    delete(mod, mod.ext[:constraints][:VAR_threshold][jy])
-                end
-                
-                # CVAR constraint
-                mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
-                α - (profit_EOM[jy] + profit_PPA[jy]) <= u[jy])
+        mod.ext[:objective] = @objective(mod, Max,
+            γ * sum(P[jy] * (profit_EOM[jy] + profit_AOPool[jy]) for jy in JY) +  (1 - γ) * CVAR
+            - penalty_EOM
+            - penalty_AOPool
+        )
+        if γ < 1
+            for jy in JY
+                delete(mod, mod.ext[:constraints][:VAR_threshold][jy])
             end
-
-        else
-            # Objective without risk aversion
-            mod.ext[:objective] = @objective(mod, Max,
-                sum(P[jy] * (profit_EOM[jy] + profit_PPA[jy])  for jy in JY)
-                - penalty_EOM
-                - penalty_PPA
-            )
+            mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
+            α - (profit_EOM[jy] + profit_AOPool[jy]) <= u[jy])
         end
-    else #Conventional generator without PPA
-        if is_risk
-            γ           = mod.ext[:parameters][:γ] # weight of expected revenues and CVAR
-            β           = mod.ext[:parameters][:β] # risk aversion parametrization
-
-            # Risk-related variables and expressions
-            α = mod.ext[:variables][:α]
-            u = mod.ext[:variables][:u]
-
-            CVAR = mod.ext[:expressions][:CVAR] = @expression(mod,
-                α - ((1/β) * sum(P[jy] * u[jy] for jy in JY))
-            )
-
-            # Objective with risk aversion
-            mod.ext[:objective] = @objective(mod, Max,
-                γ * sum(P[jy] * profit_EOM[jy] for jy in JY) + (1 - γ) * CVAR
-                - penalty_EOM
-            )
-            if γ < 1
-                for jy in JY
-                    delete(mod, mod.ext[:constraints][:VAR_threshold][jy])
-                end
-                    
-                # CVAR constraint
-                mod.ext[:constraints][:VAR_threshold] = @constraint(mod, [jy = JY],
-                α - profit_EOM[jy] <= u[jy] )
-            end
-            
-        else
-            # Objective without risk aversion
-            mod.ext[:objective] = @objective(mod, Max,
-                sum(P[jy] * profit_EOM[jy] for jy in JY)
-                - penalty_EOM
-            )
-        end
+    else
+        mod.ext[:objective] = @objective(mod, Max,
+            sum(P[jy] * (profit_EOM[jy] + profit_AOPool[jy])  for jy in JY)
+            - penalty_EOM
+            - penalty_AOPool
+        )
     end
-    
+
     optimize!(mod)
-    #=
-    println("Termination status Generator: ", gen_name, termination_status(mod))
-    println("Primal status: ", primal_status(mod))
-    println("Dual status: ", dual_status(mod))
-    try 
-        obj = objective_value(mod) 
-        println("Objective value: ", obj) 
-    catch e 
-        @warn "objective_value not available: $e" 
-    end 
-    if primal_status(mod) == MOI.FEASIBLE_POINT || termination_status(mod) in (MOI.OPTIMAL, MOI.LOCALLY_SOLVED)
-        #println("α value: ", value(mod.ext[:variables][:α])) 
-        #println("u values: ", [value(mod.ext[:variables][:u][jy]) for jy in JY])
-        println("profit values EOM: ", [value(profit_EOM[jy]) for jy in JY])
-        #println("profit values PPA: ", [value(profit_PPA[jy]) for jy in JY])
-        #println("Penalty EOM", penalty_EOM)
-        #println("Penalty PPA", penalty_PPA)
-    else 
-        @warn "No primal: don't call value() — inspect variable bounds." 
-        for v in [mod.ext[:variables][:α], first(mod.ext[:variables][:g])] 
-            println("Variable bounds for $(v): ", JuMP.lower_bound(v), " to ", JuMP.upper_bound(v)) 
-        end 
-    end
-=#
     return mod
 end
 
@@ -424,8 +391,6 @@ function solve_generator_agent_AO!(mod::Model, gen_name::String, is_risk::Bool)
 
     AO_PAIRS = mod.ext[:sets][:AO_PAIRS]
     local_AO_PAIRS = [(c, g) for (c, g) in AO_PAIRS if g == gen_name]
-
-    fuel_prices = mod.ext[:sets][:fuel_prices]
 
     g   = mod.ext[:variables][:g]
     cap = mod.ext[:variables][:cap]

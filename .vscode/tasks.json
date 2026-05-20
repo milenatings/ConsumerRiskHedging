@@ -1,0 +1,46 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Postprocess results",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/Scripts/python.exe",
+      "args": ["postprocess_results.py"],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "COPY_ADMM_HOME": "${workspaceFolder}",
+          "RESULTS_BASE_SUBDIR": "9scen"
+        }
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": false
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Postprocess results (system Python)",
+      "type": "shell",
+      "command": "python",
+      "args": ["postprocess_results.py"],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "COPY_ADMM_HOME": "${workspaceFolder}",
+          "RESULTS_BASE_SUBDIR": "9scen"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    }
+  ]
+}
