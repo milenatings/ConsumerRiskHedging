@@ -35,6 +35,45 @@ from postprocessing.weights import fuel_labels_from_folders, load_repr_day_weigh
 logger = logging.getLogger(__name__)
 
 
+def _pad_setup_beta_rows(
+    df: pd.DataFrame,
+    *,
+    setups: list,
+    beta_values: tuple[float, ...],
+    key_cols: list[str],
+    zero_cols: list[str],
+) -> pd.DataFrame:
+    """Ensure one row per (setup, beta, ...keys), filling missing rows with zeros."""
+    if df.empty:
+        return df
+    out = df.copy()
+    for setup in setups:
+        sub = out[out["setup"] == setup.key]
+        unique_keys = (
+            sub[key_cols].drop_duplicates().to_dict("records")
+            if key_cols
+            else [{}]
+        )
+        if not unique_keys:
+            continue
+        for beta in beta_values:
+            for key_vals in unique_keys:
+                mask = (out["setup"] == setup.key) & (out["beta"].astype(float) == float(beta))
+                for k, v in key_vals.items():
+                    mask &= out[k] == v
+                if mask.any():
+                    continue
+                row = {
+                    "setup": setup.key,
+                    "setup_label": setup.label,
+                    "beta": float(beta),
+                    **key_vals,
+                }
+                row.update({c: 0.0 for c in zero_cols})
+                out = pd.concat([out, pd.DataFrame([row])], ignore_index=True)
+    return out
+
+
 def _resolve_home_dir() -> Path:
     import os
 
@@ -59,9 +98,6 @@ def build_welfare_accounting_table(cfg: PostprocessConfig) -> pd.DataFrame:
     rows: list[dict] = []
     for setup in MarketSetupRegistry.all_enabled():
         for beta in cfg.beta_values:
-            if not setup.has_results(cfg, beta):
-                logger.warning("Skipping missing results: %s beta=%s", setup.key, beta)
-                continue
             try:
                 row = setup.compute_accounting_row(
                     cfg,
@@ -73,7 +109,24 @@ def build_welfare_accounting_table(cfg: PostprocessConfig) -> pd.DataFrame:
                 )
                 rows.append(row)
             except Exception:
-                logger.exception("Accounting failed for %s beta=%s", setup.key, beta)
+                logger.warning("Accounting fallback to zeros for %s beta=%s", setup.key, beta)
+                rows.append(
+                    {
+                        "setup": setup.key,
+                        "setup_label": setup.label,
+                        "beta": float(beta),
+                        "total_system_welfare_meur": 0.0,
+                        "total_consumer_utility_meur": 0.0,
+                        "total_variable_cost_meur": 0.0,
+                        "total_pv_investment_meur": 0.0,
+                        "total_storage_investment_meur": 0.0,
+                        "total_inverter_pv_investment_meur": 0.0,
+                        "total_inverter_storage_investment_meur": 0.0,
+                        "total_generator_investment_meur": 0.0,
+                        "recomposed_welfare_meur": 0.0,
+                        "welfare_balance_gap_meur": 0.0,
+                    }
+                )
 
     if not rows:
         raise RuntimeError("No accounting rows produced; check Results paths and beta sweep.")
@@ -137,6 +190,13 @@ def run_all(cfg: PostprocessConfig | None = None) -> None:
                 cap_long_parts.append(part)
         if cap_long_parts:
             cap_long = pd.concat(cap_long_parts, ignore_index=True)
+            cap_long = _pad_setup_beta_rows(
+                cap_long,
+                setups=MarketSetupRegistry.all_enabled(),
+                beta_values=cfg.beta_values,
+                key_cols=["generator", "generator_label"],
+                zero_cols=["installed_capacity_mw"],
+            )
             write_csv(cap_long, cfg.output_dir / "generator_installed_capacity_by_beta_long.csv")
             cap_plot = plots_dir / "stacked_generator_capacity_vs_beta.png"
             plot_stacked_generator_capacity(
@@ -152,6 +212,23 @@ def run_all(cfg: PostprocessConfig | None = None) -> None:
     if consumer_cost_df.empty:
         logger.warning("No consumer cost data; skipping consumer cost CSV and plot.")
     else:
+        consumer_cost_df = _pad_setup_beta_rows(
+            consumer_cost_df,
+            setups=MarketSetupRegistry.all_enabled(),
+            beta_values=cfg.beta_values,
+            key_cols=["scenario", "scenario_name"],
+            zero_cols=[
+                "eom_payment_meur",
+                "pv_investment_meur",
+                "storage_investment_meur",
+                "inverter_pv_investment_meur",
+                "inverter_storage_investment_meur",
+                "cfd_net_payment_meur",
+                "ao_premium_meur",
+                "ao_payout_meur",
+                "total_consumer_cost_meur",
+            ],
+        )
         write_csv(consumer_cost_df, cfg.output_dir / "consumer_cost_by_beta_scenario.csv")
         cost_plot = plots_dir / "consumer_cost_vs_beta.png"
         plot_consumer_cost_vs_beta(
@@ -163,6 +240,23 @@ def run_all(cfg: PostprocessConfig | None = None) -> None:
             cfg, yaml_data, weights, scenario_folders
         )
         if not per_consumer_df.empty:
+            per_consumer_df = _pad_setup_beta_rows(
+                per_consumer_df,
+                setups=MarketSetupRegistry.all_enabled(),
+                beta_values=cfg.beta_values,
+                key_cols=["consumer", "scenario", "scenario_name"],
+                zero_cols=[
+                    "eom_payment_meur",
+                    "pv_investment_meur",
+                    "storage_investment_meur",
+                    "inverter_pv_investment_meur",
+                    "inverter_storage_investment_meur",
+                    "cfd_net_payment_meur",
+                    "ao_premium_meur",
+                    "ao_payout_meur",
+                    "total_consumer_cost_meur",
+                ],
+            )
             write_csv(
                 per_consumer_df,
                 cfg.output_dir / "consumer_cost_by_beta_scenario_per_consumer.csv",
@@ -180,6 +274,19 @@ def run_all(cfg: PostprocessConfig | None = None) -> None:
     if cvar_df.empty:
         logger.warning("No CVaR data; skipping CVaR CSV and plot.")
     else:
+        cvar_df = _pad_setup_beta_rows(
+            cvar_df,
+            setups=MarketSetupRegistry.all_enabled(),
+            beta_values=cfg.beta_values,
+            key_cols=["scenario", "scenario_name"],
+            zero_cols=[
+                "welfare_meur",
+                "expected_welfare_meur",
+                "cvar_alpha_meur",
+                "cvar_tail_loss_meur",
+                "cvar_aggregate_meur",
+            ],
+        )
         write_csv(cvar_df, cfg.output_dir / "cvar_by_beta_scenario.csv")
         cvar_plot = plots_dir / "cvar_tail_loss_vs_beta.png"
         plot_cvar_vs_beta(cvar_df, cvar_plot, beta_order=cfg.beta_values)

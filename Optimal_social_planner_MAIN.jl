@@ -6,21 +6,14 @@
 ## 0. Set-up code
 HPC = "NA" # NA (not applicable) or DelftBlue
 
-const home_dir = @__DIR__
+#const home_dir = @__DIR__
 
 if HPC == "DelftBlue"
-    ENV["GRB_LICENSE_FILE"] = "./Hpc/gurobi.lic"
-    ENV["GUROBI_HOME"] = "./scratch/kbruninx/gurobi950/linux64"
     println(string("Number of threads: ", Threads.nthreads()))
 end
 
-if HPC == "ThinKing"
-    # ENV["GRB_LICENSE_FILE"] = " "
-    # ENV["GUROBI_HOME"] = " "
-end
-
 println("Optimal social planner running (single welfare maximization)...")
-using JuMP, Gurobi, MathOptInterface
+using JuMP, Ipopt, MathOptInterface
 const MOI = MathOptInterface
 using DataFrames, CSV, YAML, DataStructures
 using ProgressBars, Printf
@@ -31,14 +24,6 @@ using ArgParse
 using Statistics
 using Dates
 
-println("Define Gurobi environment...")
-const GUROBI_ENV = Gurobi.Env()
-GRBsetparam(GUROBI_ENV, "OutputFlag", "0")
-GRBsetparam(GUROBI_ENV, "Threads", "8")
-GRBsetparam(GUROBI_ENV, "QCPDual", "1")
-GRBsetparam(GUROBI_ENV, "NonConvex", "0")
-println(" ")
-
 # Include only what the social planner needs (no ADMM, no contract markets)
 include(joinpath(home_dir, "Source", "define_EOM_parameters.jl"))
 include(joinpath(home_dir, "Source", "define_social_planner_parameters.jl"))
@@ -47,7 +32,27 @@ include(joinpath(home_dir, "Source", "optimal_social_planner.jl"))
 # ---------------------------------------------------------------------------
 # Data common to all scenarios
 # ---------------------------------------------------------------------------
-CONFIG_FILE = "config_10consumers.yaml"   # or "config.yaml" for 3 consumers
+SMALL_TEST_CASE = true
+SMALL_TEST_N_SCENARIOS = 3
+SMALL_TEST_N_REPR_DAYS = 1
+SMALL_TEST_N_CONSUMERS = 2
+
+function _apply_small_test_overrides!(cfg::Dict, n_repr_days::Int, n_timesteps::Int, n_consumers::Int)
+    cfg["General"]["nReprDays"] = n_repr_days
+    cfg["General"]["nTimesteps"] = n_timesteps
+    if haskey(cfg, "Consumers")
+        consumer_keys = sort(collect(keys(cfg["Consumers"])))
+        keep_keys = Set(consumer_keys[1:min(n_consumers, length(consumer_keys))])
+        for k in collect(keys(cfg["Consumers"]))
+            if !(k in keep_keys)
+                delete!(cfg["Consumers"], k)
+            end
+        end
+    end
+    return cfg
+end
+
+CONFIG_FILE = "config_10consumers.yaml"
 data = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
 
 ts = Dict()
@@ -59,6 +64,9 @@ USE_CLUSTERED_REPR_DAYS = true   # set true to use Input/clusteredrepresentative
 if USE_CLUSTERED_REPR_DAYS
     clustered_dir = joinpath(home_dir, "Input", "clusteredrepresentativedays")
     scenario_folders = sort([d for d in readdir(clustered_dir) if isdir(joinpath(clustered_dir, d))])
+    if SMALL_TEST_CASE
+        scenario_folders = scenario_folders[1:min(SMALL_TEST_N_SCENARIOS, length(scenario_folders))]
+    end
     fuel_map = Dict("S1" => "Low", "S2" => "Mid", "S3" => "High")
     scenarios = Dict(scen_idx => Dict(
         :year => scen_idx,
@@ -70,6 +78,9 @@ if USE_CLUSTERED_REPR_DAYS
     for (scen_idx, folder) in enumerate(scenario_folders)
         subdir = joinpath(clustered_dir, folder)
         repr_df = CSV.read(joinpath(subdir, "decision_variables_short.csv"), DataFrame)
+        if SMALL_TEST_CASE
+            repr_df = repr_df[1:min(SMALL_TEST_N_REPR_DAYS, nrow(repr_df)), :]
+        end
         n_repr_days = nrow(repr_df)
         repr_days[scen_idx] = repr_df
         profiles = CSV.read(joinpath(subdir, "resulting_profiles.csv"), DataFrame)
@@ -133,6 +144,9 @@ scen_number = 1
 println(" ")
 println(string("######################  Scenario ", scen_number, "  #########################"))
 data = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
+if SMALL_TEST_CASE
+    _apply_small_test_overrides!(data, nrow(repr_days[1]), n_timesteps, SMALL_TEST_N_CONSUMERS)
+end
 
 # ---------------------------------------------------------------------------
 # Agents: only consumers and generators (no CfD/AO/PPA for the planner)
@@ -149,7 +163,10 @@ define_EOM_parameters!(EOM, data, ts, repr_days, scenarios)
 W_matrix = zeros(data["General"]["nReprDays"], length(scenarios))
 for (scen_idx, scen) in scenarios
     yr = scen[:year]
-    W_matrix[:, scen_idx] = repr_days[yr][!, :weights]
+    available_weights = repr_days[yr][!, :weights]
+    n_copy = min(length(available_weights), size(W_matrix, 1))
+    W_matrix[:, scen_idx] .= 0.0
+    W_matrix[1:n_copy, scen_idx] = available_weights[1:n_copy]
 end
 
 # Global AF dict for generators (filled by define_social_planner_parameters!)
@@ -158,7 +175,7 @@ global_AF_dict = Dict{String, Array{Float64,3}}()
 # ---------------------------------------------------------------------------
 # One model: define parameters then build and solve the planner
 # ---------------------------------------------------------------------------
-beta_sweep = [0.4, 0.2] #[1.0, 0.8, 0.6, 0.4, 0.2]
+beta_sweep = SMALL_TEST_CASE ? [1.0, 0.8, 0.6, 0.4, 0.2] : [1.0, 0.8, 0.6, 0.4, 0.2]
 sens_str(beta::Float64) = "beta$(replace(string(beta), '.' => '_'))"
 scenario_label = length(scenarios) == 27 ? "27scen" : "9scen"
 
@@ -166,9 +183,7 @@ for beta_val in beta_sweep
     println(" ")
     println(string("---- Solving social planner for beta = ", beta_val, " ----"))
 
-    mod = Model(optimizer_with_attributes(() -> Gurobi.Optimizer(GUROBI_ENV)))
-    set_optimizer_attribute(mod, "QCPDual", 1)
-    set_optimizer_attribute(mod, "NonConvex", 0)
+    mod = Model(build_social_planner_optimizer())
     define_social_planner_parameters!(mod, data, ts, agents, repr_days, scenarios, fuel_prices, W_matrix, global_AF_dict)
     mod.ext[:parameters][:β] = beta_val
     optimal_social_planner!(mod, agents, data, global_AF_dict, is_risk, EOM)
@@ -214,7 +229,7 @@ for beta_val in beta_sweep
         vars = mod.ext[:variables]
         market_duals = mod.ext[:duals][:market_balance]
         W = mod.ext[:parameters][:W]
-
+        P = mod.ext[:parameters][:P]
         n_hours = length(JH)
         n_days = length(JD)
         n_scenarios = length(JY)
@@ -224,7 +239,7 @@ for beta_val in beta_sweep
         day_idx = repeat(repeat(collect(JD), inner=n_hours), n_scenarios)
         scenario_idx = repeat(collect(JY), inner=n_hours * n_days)
 
-        # EOM prices: duals of market_balance from same-model LP re-solve (see optimal_social_planner.jl).
+        # EOM prices: KKT multipliers of market_balance from the Ipopt welfare solve.
         # Dual is in million €/GWh; export as €/MWh. Welfare is W-weighted but balance is not, so the raw
         # dual scales with repr-day weight W[jd,jy]. Divide by W for ADMM-comparable spot prices (λ_EOM).
         price_weighted_flat = [
@@ -232,7 +247,7 @@ for beta_val in beta_sweep
             for jy in JY for jd in JD for jh in JH
         ]
         price_spot_flat = [
-            1000 * market_duals[(jh, jd, jy)] / max(W[jd, jy], 1e-12)
+            1000 * market_duals[(jh, jd, jy)] / (max(W[jd, jy], 1e-12) * P[jy])
             for jy in JY for jd in JD for jh in JH
         ]
         demand_flat = [1000 * EOM["D"][jh, jd, jy] for jy in JY for jd in JD for jh in JH]
@@ -298,7 +313,6 @@ for beta_val in beta_sweep
         )
         CSV.write(overview_path, overview_df, delim=";", append=true)
         println("Results written to ", res_dir, " for ", sens)
-        restore_social_planner_qcp_form!(mod)
     else
         println("Solver did not find optimal solution: ", qcp_status)
     end

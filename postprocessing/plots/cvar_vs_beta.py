@@ -7,7 +7,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from postprocessing.plots.style import apply_style
+from postprocessing.plots.style import apply_style, setup_color, setup_label, setup_marker
 from postprocessing.plots.welfare_vs_beta import _beta_axis_order
 
 
@@ -19,6 +19,7 @@ def _line_plot_vs_beta(
     ylabel: str,
     beta_col: str = "beta",
     setup_col: str = "setup_label",
+    setup_key_col: str = "setup",
     beta_order: tuple[float, ...] | None = None,
     linestyles: list[str] | None = None,
 ) -> Path:
@@ -40,23 +41,32 @@ def _line_plot_vs_beta(
         linestyles = ["-", "--", ":", "-."]
 
     fig, ax = plt.subplots(figsize=(9, 5.5))
-    setups = list(plot_df[setup_col].unique())
+    group_col = setup_key_col if setup_key_col in plot_df.columns else setup_col
+    setups = list(plot_df[group_col].unique())
     multi_setup = len(setups) > 1
 
-    for setup_i, label in enumerate(setups):
-        grp = plot_df[plot_df[setup_col] == label].sort_values("_x")
+    for setup_i, setup_val in enumerate(setups):
+        grp = plot_df[plot_df[group_col] == setup_val].sort_values("_x")
+        setup_key = str(setup_val)
+        setup_name = setup_label(
+            setup_key,
+            fallback=str(grp[setup_col].iloc[0]) if setup_col in grp.columns else setup_key,
+        )
+        color = setup_color(setup_key)
+        marker = setup_marker(setup_key)
         for series_i, (col, series_label) in enumerate(y_cols):
             ls = linestyles[series_i % len(linestyles)]
             legend_label = (
-                f"{label} — {series_label}" if multi_setup else series_label
+                f"{setup_name} — {series_label}" if multi_setup else series_label
             )
             ax.plot(
                 grp["_x"],
                 grp[col],
-                marker="o",
+                marker=marker,
                 linewidth=2.2,
                 markersize=8,
                 linestyle=ls,
+                color=color,
                 label=legend_label,
             )
 
@@ -123,6 +133,8 @@ def plot_cvar_vs_beta(
     beta_col: str = "beta",
     cvar_col: str = "cvar_tail_loss_meur",
     scenario_col: str = "scenario",
+    setup_key_col: str = "setup",
+    setup_label_col: str = "setup_label",
     beta_order: tuple[float, ...] | None = None,
     jitter: float = 0.06,
 ) -> Path:
@@ -150,16 +162,23 @@ def plot_cvar_vs_beta(
     plot_df["_x"] = plot_df["_x"] + plot_df[scenario_col].map(jitter_map)
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    cmap = plt.cm.tab10
-    for i, scen in enumerate(scenarios):
-        sub = plot_df[plot_df[scenario_col] == scen]
+    group_col = setup_key_col if setup_key_col in plot_df.columns else setup_label_col
+    for setup_val, sub_setup in plot_df.groupby(group_col, sort=False):
+        setup_key = str(setup_val)
+        setup_name = setup_label(
+            setup_key,
+            fallback=str(sub_setup[setup_label_col].iloc[0])
+            if setup_label_col in sub_setup.columns
+            else setup_key,
+        )
         ax.scatter(
-            sub["_x"],
-            sub[cvar_col],
+            sub_setup["_x"],
+            sub_setup[cvar_col],
             s=55,
             alpha=0.85,
-            color=cmap(i % 10),
-            label=str(scen),
+            color=setup_color(setup_key),
+            marker=setup_marker(setup_key),
+            label=setup_name,
             edgecolors="white",
             linewidths=0.4,
             zorder=3,
@@ -171,7 +190,7 @@ def plot_cvar_vs_beta(
     ax.set_xticklabels([f"{b:g}" for b in order])
     ax.set_xlim(-0.35, len(order) - 1 + 0.35)
     ax.legend(
-        title="Scenario",
+        title="Setup",
         bbox_to_anchor=(1.02, 1),
         loc="upper left",
         fontsize=8,

@@ -14,7 +14,7 @@ General:
   CfDPool_market_active: NO
   AOPool_market_active: NO
   AO_market_active: NO
-  gamma: 0.5
+  gamma: 1.0 #0.5
   beta: 1.0
   λ_AO: 0.2
 
@@ -25,7 +25,7 @@ ADMM:
   rho_AO_Pool: 0.1
   rho_AO: 0.1
   max_iter: 2000
-  epsilon_EOM: 0.1
+  epsilon_EOM: 0.001
   epsilon_CfD: 0.1
   epsilon_CfD_Pool: 0.1
   epsilon_AO_Pool: 0.1
@@ -38,8 +38,8 @@ EOM:
 Consumers:
   TypeA:
     Share: 0.08
-    PV_cap_max: 0.000003
-    Storage_cap_max: 0.000005
+    PV_cap_max: 0 #0.000003
+    Storage_cap_max: 0 #0.000005
     D: "Cons_1"
     PV_AF: "SOLAR_SOUTH"
     PV_inst: 300
@@ -54,13 +54,13 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   TypeB:
     Share: 0.12
-    PV_cap_max: 0.000004
-    Storage_cap_max: 0.000005
+    PV_cap_max: 0 #0.000004
+    Storage_cap_max: 0 #0.000005
     D: "Cons_2"
     PV_AF: "SOLAR_WEST"
     PV_inst: 300
@@ -75,13 +75,13 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   TypeC:
     Share: 0.10
-    PV_cap_max: 0.000005
-    Storage_cap_max: 0.000005
+    PV_cap_max: 0 #0.000005
+    Storage_cap_max: 0 #0.000005
     D: "Cons_3"
     PV_AF: "SOLAR_SOUTH"
     PV_inst: 300
@@ -96,13 +96,13 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   TypeD:
     Share: 0.09
-    PV_cap_max: 0.000004
-    Storage_cap_max: 0.000006
+    PV_cap_max: 0 #0.000004
+    Storage_cap_max: 0 #0.000006
     D: "Cons_4"
     PV_AF: "SOLAR_WEST"
     PV_inst: 300
@@ -117,13 +117,13 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   TypeE:
     Share: 0.11
-    PV_cap_max: 0.000003
-    Storage_cap_max: 0.000005
+    PV_cap_max: 0 #0.000003
+    Storage_cap_max: 0 #0.000005
     D: "Cons_5"
     PV_AF: "SOLAR_SOUTH"
     PV_inst: 300
@@ -138,13 +138,13 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   TypeF:
     Share: 0.10
-    PV_cap_max: 0.000006
-    Storage_cap_max: 0.000005
+    PV_cap_max: 0 #0.000006
+    Storage_cap_max: 0 #0.000005
     D: "Cons_6"
     PV_AF: "SOLAR_WEST"
     PV_inst: 300
@@ -164,8 +164,8 @@ Consumers:
 
   TypeG:
     Share: 0.09
-    PV_cap_max: 0.0000005
-    Storage_cap_max: 0.0000005
+    PV_cap_max: 0 #0.0000005
+    Storage_cap_max: 0 #0.0000005
     D: "Cons_7"
     PV_AF: "SOLAR_SOUTH"
     PV_inst: 300
@@ -180,13 +180,13 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   TypeH:
     Share: 0.11
-    PV_cap_max: 0.000004
-    Storage_cap_max: 0.0000006
+    PV_cap_max: 0 #0.000004
+    Storage_cap_max: 0 #0.0000006
     D: "Cons_8"
     PV_AF: "SOLAR_WEST"
     PV_inst: 300
@@ -201,13 +201,13 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   TypeI:
     Share: 0.10
-    PV_cap_max: 0.000003
-    Storage_cap_max: 0.0000005
+    PV_cap_max: 0 #0.000003
+    Storage_cap_max: 0 #0.0000005
     D: "Cons_9"
     PV_AF: "SOLAR_SOUTH"
     PV_inst: 300
@@ -222,13 +222,13 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   TypeJ:
     Share: 0.10
-    PV_cap_max: 0.000005
-    Storage_cap_max: 0.0000005
+    PV_cap_max: 0 #0.000005
+    Storage_cap_max: 0 #0.0000005
     D: "Cons_10"
     PV_AF: "SOLAR_WEST"
     PV_inst: 300
@@ -243,7 +243,7 @@ Consumers:
     VOLL: 3
     wwith: 0.0001
     winj: 0.0001
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
 Generators:
@@ -255,7 +255,7 @@ Generators:
     i: 5
     CfD: NO
     AO: YES
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   MidMerit:
@@ -266,7 +266,7 @@ Generators:
     i: 5
     CfD: NO
     AO: YES
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   Peak:
@@ -277,7 +277,7 @@ Generators:
     i: 5
     CfD: NO
     AO: YES
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   WindOnshore:
@@ -289,7 +289,7 @@ Generators:
     AF: "WIND_ONSHORE"
     CfD: YES
     AO: NO
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666
 
   SolarCommercial:
@@ -301,5 +301,5 @@ Generators:
     AF: "SOLAR_SOUTH"
     CfD: YES
     AO: NO
-    gamma: 0.5
+    gamma: 1.0 #0.5
     beta: 0.666

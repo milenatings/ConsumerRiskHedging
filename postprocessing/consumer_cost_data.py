@@ -31,6 +31,14 @@ PLACEHOLDER_COMPONENTS: frozenset[str] = frozenset(
 )
 
 
+def n_scenarios_from_eom(df_eom: pd.DataFrame) -> int:
+    """Number of scenarios in an EOM results table (1..n), not the input folder count."""
+    scen = df_eom["Scenario"].to_numpy(dtype=int)
+    if scen.size == 0:
+        return 0
+    return int(np.max(scen))
+
+
 def _price_column(df_eom: pd.DataFrame) -> str:
     for name in ("Price_EOM_EUR_per_MWh", "Price_EOM_weighted_dual_EUR_per_MWh", "Price"):
         if name in df_eom.columns:
@@ -127,7 +135,7 @@ def _eom_payment_per_consumer_scenario(
     price_col: str,
 ) -> dict[str, np.ndarray]:
     """Weighted EOM energy bill per consumer and scenario (million €)."""
-    n_scen = weights.shape[1]
+    n_scen = n_scenarios_from_eom(df_eom)
     eom = {c: np.zeros(n_scen, dtype=float) for c in consumer_ids}
     scen = df_eom["Scenario"].to_numpy(dtype=int) - 1
     day = df_eom["Day"].to_numpy(dtype=int) - 1
@@ -153,7 +161,7 @@ def _eom_payment_per_scenario(
 ) -> np.ndarray:
     """Weighted EOM energy bill per scenario, all consumers summed (million €)."""
     by_c = _eom_payment_per_consumer_scenario(df_eom, consumer_ids, weights, price_col)
-    n_scen = weights.shape[1]
+    n_scen = n_scenarios_from_eom(df_eom)
     total = np.zeros(n_scen, dtype=float)
     for arr in by_c.values():
         total += arr

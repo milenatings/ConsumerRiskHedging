@@ -14,6 +14,7 @@ from postprocessing.accounting.economics import (
 from postprocessing.config import PostprocessConfig
 from postprocessing.io_utils import read_csv
 from postprocessing.setups.base import MarketSetup, MarketSetupRegistry
+from postprocessing.setups.eom_only import EOMOnlySetup
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,15 @@ class SocialPlannerSetup(MarketSetup):
 
     def welfare_file_suffix(self) -> str:
         return "SocialPlanner"
+
+    def has_results(self, cfg: PostprocessConfig, beta: float) -> bool:
+        return (
+            self.welfare_per_scenario_path(cfg, beta).is_file()
+            or (
+                self.eom_results_path(cfg, beta).is_file()
+                and self.capacities_path(cfg, beta).is_file()
+            )
+        )
 
     def load_welfare_per_scenario(self, cfg: PostprocessConfig, beta: float) -> pd.Series:
         return load_welfare_series(self.welfare_per_scenario_path(cfg, beta))
@@ -65,3 +75,4 @@ class SocialPlannerSetup(MarketSetup):
 
 def register_default_setups() -> None:
     MarketSetupRegistry.register(SocialPlannerSetup())
+    MarketSetupRegistry.register(EOMOnlySetup())

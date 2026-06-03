@@ -4,281 +4,46 @@
 Build and solve one welfare maximization: one risk-averse objective, all consumer and
 generator constraints, no contract markets. Uses data from define_social_planner_parameters!.
 
-Dual recovery (TU Delft / Jafarinejad social_planner pattern, adapted for quadratic gen cost):
-  1. Solve convex QCP.
-  2. **Before any `fix`**, snapshot all `value(...)` used below.
-  3. Fix **consumer** dispatch / storage / BTM capacities and **generator nameplate** ``cap_gen``
-     at the QCP optimum (analogue of fixing elastic ``demand_var_keys`` only).
-  4. Delete quadratic ``sw_aux ≤ system_welfare`` epigraph; replace with a **linear** epigraph:
-     ``sw_aux ≤`` (constant consumer welfare at optimum) ``+`` (affine linearization of
-     generator variable cost in ``g_gen`` at ``ĝ``) ``-`` ``IC·\\hat{cap}``.
-  5. If CVaR is on, keep **linear** tail constraints ``α - sw_aux ≤ u`` (same algebraic form;
-     delete & re-add so Gurobi sees an LP).
-  6. **Keep the original risk-adjusted objective**; re-solve LP; read ``market_balance`` duals.
-  7. Restore QC epigraph, CVaR QC links, and unfix variables after saving.
+EOM prices are Ipopt **KKT multipliers** (JuMP `dual`) of the linear `market_balance` constraints
+at the welfare optimum — no second solve.
 """
 
-# Variables whose welfare contains d_ELA^2 (must be fixed before LP re-solve).
-const DEMAND_QUADRATIC_VAR_KEYS = (:d_ELA,)
+const PLANNER_TERMINATION_OK = (MOI.OPTIMAL, MOI.LOCALLY_SOLVED)
 
-# Consumer time-series in market balance (fixed at QCP optimum so LP duals attach to g_gen).
-const MARKET_COUPLING_VAR_KEYS = (:d_ELA, :d_VOLL, :gpv, :ch, :dis, :w_off_p, :w_inj_p, :e)
-
-# Capacity / investment — consumer-side (fixed during dual recovery; analogue of locking demand).
-const CONSUMER_CAPACITY_VAR_KEYS = (:pv_cap, :storage_cap, :inverter_cap_s, :inverter_cap_pv)
-
-
-function _collect_planner_var_refs(var_dict::Dict, key::Symbol, agents::Dict)
-    refs = JuMP.VariableRef[]
-    if key == :cap_gen
-        for r in agents[:Gen]
-            push!(refs, var_dict[key][r])
-        end
-    elseif key in CONSUMER_CAPACITY_VAR_KEYS
-        for c in agents[:Cons]
-            push!(refs, var_dict[key][c])
-        end
-    elseif key in union(DEMAND_QUADRATIC_VAR_KEYS, MARKET_COUPLING_VAR_KEYS) || key == :g_gen
-        agent_set = key == :g_gen ? agents[:Gen] : agents[:Cons]
-        for id in agent_set
-            push!(refs, var_dict[key][id]...)
-        end
-    end
-    return refs
-end
-
-"""Linear tangent to weighted quadratic gen variable cost at QCP optimum ``ĝ``."""
-function _linearized_gen_var_cost_expr(
-    mod::Model,
-    g_var,
-    A_r::Float64,
-    B_rjy::Float64,
-    g_hat::Float64,
-    W_jd::Float64,
-)
-    return W_jd * ((A_r * g_hat + B_rjy) * g_var - (A_r / 2) * g_hat^2)
-end
-
-"""
-    _dual_recovery_fix_tuples_before_fix!(mod, agents)
-
-Return ``(VariableRef, value)`` for every primal we lock — **snapshot `value` before `fix`**.
-Analogue of fixing `demand_var_keys` plus BTM capacities and `cap_gen`; ``g_gen`` stays free.
-"""
-function _dual_recovery_fix_tuples_before_fix!(mod::Model, agents::Dict)
-    var_dict = mod.ext[:variables]
-    key_order::Vector{Symbol} = vcat(
-        collect(DEMAND_QUADRATIC_VAR_KEYS),
-        collect(MARKET_COUPLING_VAR_KEYS),
-        collect(CONSUMER_CAPACITY_VAR_KEYS),
-        [:cap_gen],
+"""JuMP optimizer factory for the social planner (Ipopt NLP/QC). Requires `using Ipopt` in Main."""
+function build_social_planner_optimizer()
+    return optimizer_with_attributes(
+        Ipopt.Optimizer,
+        "print_level" => 5,
+        "max_iter" => 20_000,
+        "tol" => 1e-6,
+        "acceptable_tol" => 1e-5,
     )
-    tuples = Tuple{JuMP.VariableRef, Float64}[]
-    seen = Set{JuMP.VariableRef}()
-    for key in key_order
-        for v in _collect_planner_var_refs(var_dict, key, agents)
-            if !(v in seen)
-                push!(tuples, (v, value(v)))
-                push!(seen, v)
-            end
-        end
-    end
-    return tuples
 end
 
-"""
-    recover_social_planner_market_duals!(mod, agents)
+function _planner_termination_ok(status)
+    return status in PLANNER_TERMINATION_OK
+end
 
-TU Delft-style dual recovery (Jafarinejad `social_planner.jl`): fix elastic / consumer
-quantities and capacities, replace the quadratic welfare epigraph with a **linear** upper
-bound (constant evaluated consumer wedge + tangent linearization of quadratic gen costs in
-``g_gen``), keep CVaR and the **original** risk-adjusted objective, re-solve LP, read balance duals.
-"""
-function recover_social_planner_market_duals!(mod::Model, agents::Dict)
-    state = mod.ext[:planner_state]
-    var_dict = mod.ext[:variables]
+function set_planner_ipopt_solve_options!(mod::Model)
+    set_optimizer_attribute(mod, "print_level", 5)
+    set_optimizer_attribute(mod, "max_iter", 20_000)
+    set_optimizer_attribute(mod, "tol", 1e-6)
+end
+
+"""Store `market_balance` KKT multipliers from the current Ipopt solution in `mod.ext[:duals]`."""
+function store_social_planner_market_duals!(mod::Model)
+    market_balance = mod.ext[:constraints][:market_balance]
     JH = mod.ext[:sets][:JH]
     JD = mod.ext[:sets][:JD]
     JY = mod.ext[:sets][:JY]
-    β = mod.ext[:parameters][:β]
-    γ = mod.ext[:parameters][:γ]
-    W = mod.ext[:parameters][:W]
-    planner = mod.ext[:planner]
-    gens_param = planner[:generators]
-    A_r = gens_param[:A]
-    B_r = gens_param[:B]
-    IC_r = gens_param[:IC]
-    g_gen = var_dict[:g_gen]
-    cap_gen = var_dict[:cap_gen]
-    cons_welfare = state[:cons_welfare]
-    sw_aux = state[:sw_aux]
-
-    epigraph_refs = state[:epigraph_refs]
-    market_balance = mod.ext[:constraints][:market_balance]
-    use_cvar = state[:use_cvar]
-
-    # Phase A: snapshot — first `fix` invalidates primal cache (cf. TU Delft Phase A commentary).
-    vars_and_vals = _dual_recovery_fix_tuples_before_fix!(mod, agents)
-    primal_snapshot =
-        Dict{JuMP.VariableRef, Float64}(v => val for (v, val) in vars_and_vals)
-    # Dispatch stays free during recovery; still snapshot for diagnostics if LP fails.
-    for r in agents[:Gen], jh in JH, jd in JD, jy in JY
-        gv = var_dict[:g_gen][r][jh, jd, jy]
-        primal_snapshot[gv] = value(gv)
-    end
-
-    demand_welfare_const = Dict{Int, Float64}()
-    gen_invest_const = Dict{Int, Float64}()
-    g_hat = Dict{Tuple{String, Int, Int, Int}, Float64}()
-    cap_hat = Dict{String, Float64}()
-    for r in agents[:Gen]
-        cap_hat[r] = value(cap_gen[r])
-    end
-    for jy in JY
-        demand_welfare_const[jy] =
-            sum(value(cons_welfare[c][jy]) for c in agents[:Cons])
-        gen_invest_const[jy] = -sum(IC_r[r] * cap_hat[r] for r in agents[:Gen])
-    end
-    for r in agents[:Gen], jy in JY, jd in JD, jh in JH
-        g_hat[(r, jh, jd, jy)] = value(g_gen[r][jh, jd, jy])
-    end
-
-    fixed_vars = JuMP.VariableRef[]
-    for (v, val) in vars_and_vals
-        fix(v, val; force = true)
-        push!(fixed_vars, v)
-    end
-
-    for jy in JY
-        delete(mod, epigraph_refs[jy])
-    end
-    unregister(mod, :social_welfare_epigraph)
-
-    gen_var_welfare_linear = Dict{String, Any}()
-    for r in agents[:Gen]
-        gen_var_welfare_linear[r] = @expression(
-            mod,
-            [jy in JY],
-            -sum(
-                _linearized_gen_var_cost_expr(
-                    mod,
-                    g_gen[r][jh, jd, jy],
-                    A_r[r],
-                    B_r[r][jy],
-                    g_hat[(r, jh, jd, jy)],
-                    W[jd, jy],
-                )
-                for jh in JH, jd in JD
-            ),
-        )
-    end
-
-    epigraph_lp = @constraint(
-        mod,
-        social_welfare_epigraph_lp[jy in JY],
-        sw_aux[jy] <=
-        demand_welfare_const[jy] + gen_invest_const[jy] +
-        sum(gen_var_welfare_linear[r][jy] for r in agents[:Gen]),
-    )
-
-    if use_cvar
-        cvar_refs = state[:cvar_refs]
-        for jy in JY
-            delete(mod, cvar_refs[jy])
-        end
-        unregister(mod, :cvar_tail_system)
-        cvar_lp = @constraint(
-            mod,
-            cvar_tail_system_lp[jy in JY],
-            state[:alpha_var] - sw_aux[jy] <= state[:u_var][jy],
-        )
-        state[:cvar_lp_refs] = cvar_lp
-    end
-
-    println(
-        "Dual recovery (TU Delft layout): locked $(length(fixed_vars)) primals; ",
-        "LP re-solve with linear epigraph (+ CVaR) for market_balance duals...",
-    )
-    set_optimizer_attribute(mod, "QCPDual", 0)
-    optimize!(mod)
-
-    lp_status = termination_status(mod)
-    if lp_status != MOI.OPTIMAL
-        max_imbalance = 0.0
-        system_demand = mod.ext[:system_demand]
-        snap = primal_snapshot
-        for jh in JH, jd in JD, jy in JY
-            gen_side = sum(snap[var_dict[:g_gen][r][jh, jd, jy]] for r in agents[:Gen])
-            rhs = system_demand[jh, jd, jy]
-            for c in agents[:Cons]
-                rhs +=
-                    snap[var_dict[:d_ELA][c][jh, jd, jy]] +
-                    snap[var_dict[:d_VOLL][c][jh, jd, jy]] -
-                    snap[var_dict[:gpv][c][jh, jd, jy]] -
-                    snap[var_dict[:dis][c][jh, jd, jy]] +
-                    snap[var_dict[:ch][c][jh, jd, jy]]
-            end
-            max_imbalance = max(max_imbalance, abs(gen_side - rhs))
-        end
-        error(
-            "LP dual-recovery failed with status $lp_status (β=$β γ=$γ). " *
-            "QCP primal market imbalance (max over hours): $(max_imbalance).",
-        )
-    end
-
     mod.ext[:duals] = Dict(
         :market_balance => Dict{Tuple{Int, Int, Int}, Float64}(
             (jh, jd, jy) => dual(market_balance[jh, jd, jy]) for jh in JH, jd in JD, jy in JY
         ),
     )
-    state[:lp_recovery] = Dict(
-        :fixed_vars => fixed_vars,
-        :epigraph_lp => epigraph_lp,
-        :use_cvar => use_cvar,
-    )
-    return mod
-end
-
-"""Restore QCP epigraph and unfix primals after dual recovery (call after saving results)."""
-function restore_social_planner_qcp_form!(mod::Model)
-    state = mod.ext[:planner_state]
-    lp_info = get(state, :lp_recovery, nothing)
-    lp_info === nothing && return mod
-
-    system_welfare = state[:system_welfare]
-    sw_aux = state[:sw_aux]
-    JY = mod.ext[:sets][:JY]
-
-    for v in lp_info[:fixed_vars]
-        unfix(v)
-    end
-
-    if haskey(lp_info, :epigraph_lp)
-        lp_epigraph = lp_info[:epigraph_lp]
-        for jy in JY
-            delete(mod, lp_epigraph[jy])
-        end
-        unregister(mod, :social_welfare_epigraph_lp)
-    end
-
-    if lp_info[:use_cvar]
-        cvar_lp = mod[:cvar_tail_system_lp]
-        for jy in JY
-            delete(mod, cvar_lp[jy])
-        end
-        unregister(mod, :cvar_tail_system_lp)
-        cvar_refs = @constraint(mod, cvar_tail_system[jy in JY],
-            state[:alpha_var] - sw_aux[jy] <= state[:u_var][jy]
-        )
-        state[:cvar_refs] = cvar_refs
-    end
-
-    epigraph_restored = @constraint(mod, social_welfare_epigraph[jy in JY], sw_aux[jy] <= system_welfare[jy])
-    state[:epigraph_refs] = epigraph_restored
-
-    delete!(state, :lp_recovery)
-
-    set_optimizer_attribute(mod, "QCPDual", 1)
+    n_prices = length(JH) * length(JD) * length(JY)
+    println("Stored market_balance KKT multipliers ($n_prices timesteps).")
     return mod
 end
 
@@ -450,39 +215,19 @@ function optimal_social_planner!(
     mod.ext[:constraints] = Dict(:market_balance => market_balance)
     mod.ext[:system_demand] = system_demand
     mod.ext[:expressions] = Dict(:system_welfare => system_welfare, :sw_aux => sw_aux)
-    mod.ext[:planner_state] = Dict(
-        :sw_aux => sw_aux,
-        :system_welfare => system_welfare,
-        :cons_welfare => cons_welfare,
-        :gen_cost => gen_cost,
-        :epigraph_refs => epigraph_refs,
-        :cvar_refs => cvar_refs,
-        :alpha_var => α,
-        :u_var => u,
-        :use_cvar => use_cvar,
-        :demand_var_keys => collect(DEMAND_QUADRATIC_VAR_KEYS),
-        :dual_recovery_fixed_key_union => vcat(
-            collect(DEMAND_QUADRATIC_VAR_KEYS),
-            collect(MARKET_COUPLING_VAR_KEYS),
-            collect(CONSUMER_CAPACITY_VAR_KEYS),
-            [:cap_gen],
-        ),
-    )
-
-    println("Solving optimal social planner (QCP)...")
-    set_optimizer_attribute(mod, "NumericFocus", 1)
+    println("Solving optimal social planner (Ipopt)...")
+    set_planner_ipopt_solve_options!(mod)
     optimize!(mod)
 
     qcp_status = termination_status(mod)
-    if qcp_status != MOI.OPTIMAL && qcp_status != MOI.LOCALLY_SOLVED
-        error("Social planner QCP solve failed (status: $qcp_status).")
+    if !_planner_termination_ok(qcp_status)
+        error("Social planner solve failed (status: $qcp_status).")
     end
-    println("QCP solved with status $qcp_status.")
+    println("Solve finished with status $qcp_status.")
     mod.ext[:qcp_status] = qcp_status
     mod.ext[:qcp_objective_value] = objective_value(mod)
 
-    recover_social_planner_market_duals!(mod, agents)
-    println("LP dual recovery complete; market_balance duals stored in mod.ext[:duals].")
+    store_social_planner_market_duals!(mod)
 
     return mod
 end

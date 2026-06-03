@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from postprocessing.plots.style import apply_style
+from postprocessing.plots.style import apply_style, setup_color, setup_label, setup_marker
 from postprocessing.plots.welfare_vs_beta import _beta_axis_order
 
 
@@ -19,6 +19,8 @@ def plot_consumer_cost_vs_beta(
     beta_col: str = "beta",
     cost_col: str = "total_consumer_cost_meur",
     scenario_col: str = "scenario",
+    setup_key_col: str = "setup",
+    setup_label_col: str = "setup_label",
     beta_order: tuple[float, ...] | None = None,
     jitter: float = 0.06,
     title: str | None = None,
@@ -48,16 +50,23 @@ def plot_consumer_cost_vs_beta(
     plot_df["_x"] = plot_df["_x"] + plot_df[scenario_col].map(jitter_map)
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    cmap = plt.cm.tab10
-    for i, scen in enumerate(scenarios):
-        sub = plot_df[plot_df[scenario_col] == scen]
+    group_col = setup_key_col if setup_key_col in plot_df.columns else setup_label_col
+    for setup_val, sub_setup in plot_df.groupby(group_col, sort=False):
+        setup_key = str(setup_val)
+        setup_name = setup_label(
+            setup_key,
+            fallback=str(sub_setup[setup_label_col].iloc[0])
+            if setup_label_col in sub_setup.columns
+            else setup_key,
+        )
         ax.scatter(
-            sub["_x"],
-            sub[cost_col],
+            sub_setup["_x"],
+            sub_setup[cost_col],
             s=55,
             alpha=0.85,
-            color=cmap(i % 10),
-            label=str(scen),
+            color=setup_color(setup_key),
+            marker=setup_marker(setup_key),
+            label=setup_name,
             edgecolors="white",
             linewidths=0.4,
             zorder=3,
@@ -71,7 +80,7 @@ def plot_consumer_cost_vs_beta(
     ax.set_xticklabels([f"{b:g}" for b in order])
     ax.set_xlim(-0.35, len(order) - 1 + 0.35)
     ax.legend(
-        title="Scenario",
+        title="Setup",
         bbox_to_anchor=(1.02, 1),
         loc="upper left",
         fontsize=8,

@@ -27,9 +27,8 @@ home_dir = @__DIR__
 println("Define Gurobi environment...")
 println("        ")
 const GUROBI_ENV = Gurobi.Env()
-# set parameters:
-GRBsetparam(GUROBI_ENV, "OutputFlag", "0")   
-GRBsetparam(GUROBI_ENV, "Threads", "8")   
+GRBsetparam(GUROBI_ENV, "OutputFlag", "0")
+GRBsetparam(GUROBI_ENV, "Threads", "8")
 println("        ")
 
 # Include functions
@@ -53,6 +52,27 @@ include(joinpath(home_dir,"Source","auxiliary_funcions.jl"))
 # ---------------------------------------------------------------------------
 # 1. Configuration: data source, scenario count, run mode
 # ---------------------------------------------------------------------------
+# Quick sanity test (small): 3-consumer config, 2 scenarios, 1 representative day, beta=1.0.
+SMALL_TEST_CASE = true
+SMALL_TEST_N_SCENARIOS = 3
+SMALL_TEST_N_REPR_DAYS = 1
+SMALL_TEST_N_CONSUMERS = 2
+
+function _apply_small_test_overrides!(cfg::Dict, n_repr_days::Int, n_timesteps::Int, n_consumers::Int)
+    cfg["General"]["nReprDays"] = n_repr_days
+    cfg["General"]["nTimesteps"] = n_timesteps
+    if haskey(cfg, "Consumers")
+        consumer_keys = sort(collect(keys(cfg["Consumers"])))
+        keep_keys = Set(consumer_keys[1:min(n_consumers, length(consumer_keys))])
+        for k in collect(keys(cfg["Consumers"]))
+            if !(k in keep_keys)
+                delete!(cfg["Consumers"], k)
+            end
+        end
+    end
+    return cfg
+end
+
 # Clustered representative days: Input/clusteredrepresentativedays (decision_variables_short, resulting_profiles)
 USE_CLUSTERED_REPR_DAYS = true
 # Run 9 or 27 scenarios: false = 9 (one per time series), true = 27 (9 × 3 fuel). Built in section 2 below.
@@ -60,7 +80,7 @@ CROSS_TIMESERIES_WITH_FUEL = false
 # AO strike (million €/GWh) comes from config (General.λ_AO).
 # Data common to all scenarios data
 if USE_CLUSTERED_REPR_DAYS
-    CONFIG_FILE = "config_10consumers.yaml"   # or "config.yaml" for 3 consumers
+    CONFIG_FILE = "config_10consumers.yaml"
     data = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
 else
     CONFIG_FILE = "config.yaml"
@@ -78,6 +98,9 @@ if USE_CLUSTERED_REPR_DAYS
     # Load from Input/clusteredrepresentativedays: one subfolder per time-series (e.g. 2020_S1, 2021_S2, ...)
     clustered_dir = joinpath(home_dir, "Input", "clusteredrepresentativedays")
     scenario_folders = sort([d for d in readdir(clustered_dir) if isdir(joinpath(clustered_dir, d))])
+    if SMALL_TEST_CASE
+        scenario_folders = scenario_folders[1:min(SMALL_TEST_N_SCENARIOS, length(scenario_folders))]
+    end
     n_timeseries = length(scenario_folders)   # 9 folders => 9 time series (ts[1]..ts[9])
     fuel_scenarios_list = ["Low", "Mid", "High"]
     n_timesteps = 24
@@ -85,6 +108,9 @@ if USE_CLUSTERED_REPR_DAYS
         subdir = joinpath(clustered_dir, folder)
         # Representative days: decision_variables_short (periods, weights)
         repr_df = CSV.read(joinpath(subdir, "decision_variables_short.csv"), DataFrame)
+        if SMALL_TEST_CASE
+            repr_df = repr_df[1:min(SMALL_TEST_N_REPR_DAYS, nrow(repr_df)), :]
+        end
         n_repr_days = nrow(repr_df)
         repr_days[scen_idx] = repr_df
         # Timeseries: resulting_profiles (period, time_step, Load, Wind_Onshore, ...)
@@ -186,7 +212,7 @@ println("   ")
 # 4. Runs: edit `beta_values` and `market_setups` to debug (each setup × each β).
 #    Tuple: (folder_name, CfD_market_active, CfDPool_market_active, AOPool_market_active, AO_bilateral).
 # ---------------------------------------------------------------------------
-beta_values = [1.0] #, 0.6] #[1.0, 0.8, 0.6, 0.4, 0.2] #
+beta_values = SMALL_TEST_CASE ? [1.0, 0.8, 0.6, 0.4, 0.2] : [1.0, 0.8, 0.6, 0.4, 0.2]
 market_setups = [
     ("EOM_only", false, false, false, false),
     #("AO", false, false, false, true),
@@ -204,6 +230,9 @@ scenario_label = CROSS_TIMESERIES_WITH_FUEL ? "27scen" : "9scen"
 for setup in market_setups
     setup_name, cf, pool, ao_pool, ao = setup
     data_cfg = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
+    if SMALL_TEST_CASE
+        _apply_small_test_overrides!(data_cfg, nrow(repr_days[1]), n_timesteps, SMALL_TEST_N_CONSUMERS)
+    end
     strike_for_ao = (ao || ao_pool) ? data_cfg["General"]["λ_AO"] : nothing
     setup_folder = ao ? "AO_strike_$(replace(string(strike_for_ao), '.' => '_'))" : (ao_pool ? "AOPool" : setup_name)
     results_subdir_base = "$(scenario_label)/$(setup_folder)"
@@ -212,6 +241,9 @@ for setup in market_setups
     for beta_val in beta_values
         println("  --- beta = $beta_val ---")
         run_data = YAML.load_file(joinpath(home_dir, "Input", CONFIG_FILE))
+        if SMALL_TEST_CASE
+            _apply_small_test_overrides!(run_data, nrow(repr_days[1]), n_timesteps, SMALL_TEST_N_CONSUMERS)
+        end
         run_data["General"]["CfD_market_active"] = cf ? "YES" : "NO"
         run_data["General"]["CfDPool_market_active"] = pool ? "YES" : "NO"
         run_data["General"]["AOPool_market_active"] = ao_pool ? "YES" : "NO"
@@ -262,7 +294,10 @@ for setup in market_setups
         W_matrix = zeros(run_data["General"]["nReprDays"], length(scenarios))
         for (scen_idx, scen) in scenarios
             yr = scen[:year]
-            W_matrix[:, scen_idx] = repr_days[yr][!, :weights]
+            available_weights = repr_days[yr][!, :weights]
+            n_copy = min(length(available_weights), size(W_matrix, 1))
+            W_matrix[:, scen_idx] .= 0.0
+            W_matrix[1:n_copy, scen_idx] = available_weights[1:n_copy]
         end
         P = ones(length(scenarios)) / length(scenarios)
         for m in agents[:Cons]

@@ -7,7 +7,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from postprocessing.plots.style import apply_style
+from postprocessing.plots.style import apply_style, setup_color, setup_label, setup_marker
 
 # Left → right on the x-axis (β = 1.0 first).
 DEFAULT_BETA_ORDER: tuple[float, ...] = (1.0, 0.8, 0.6, 0.4, 0.2)
@@ -36,6 +36,7 @@ def plot_system_welfare_vs_beta(
     welfare_col: str = "total_system_welfare_meur",
     beta_col: str = "beta",
     setup_col: str = "setup_label",
+    setup_key_col: str = "setup",
     beta_order: tuple[float, ...] | None = None,
 ) -> Path:
     """
@@ -55,14 +56,26 @@ def plot_system_welfare_vs_beta(
     plot_df["_x"] = plot_df[beta_col].map(pos)
 
     fig, ax = plt.subplots(figsize=(9, 5.5))
-    for label, grp in plot_df.groupby(setup_col, sort=False):
+    group_col = setup_key_col if setup_key_col in plot_df.columns else setup_col
+    for group_value, grp in plot_df.groupby(group_col, sort=False):
         grp = grp.sort_values("_x")
+        if group_col == setup_key_col:
+            key = str(group_value)
+            label = setup_label(key, fallback=str(grp[setup_col].iloc[0]) if setup_col in grp.columns else key)
+            color = setup_color(key)
+            marker = setup_marker(key)
+        else:
+            key = str(group_value)
+            label = str(group_value)
+            color = setup_color(key)
+            marker = setup_marker(key)
         ax.plot(
             grp["_x"],
             grp[welfare_col],
-            marker="o",
+            marker=marker,
             linewidth=2.2,
             markersize=8,
+            color=color,
             label=label,
         )
 

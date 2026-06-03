@@ -1,6 +1,8 @@
 function define_EOM_parameters!(EOM::Dict, data::Dict, ts::Dict, repr_days::Dict, scenarios::Dict)
     # Timeseries demand and representative day weights
-    EOM["D"] = Array{Float64}(undef, data["General"]["nTimesteps"], data["General"]["nReprDays"], length(scenarios))
+    n_timesteps = Int(data["General"]["nTimesteps"])
+    n_repr_days_cfg = Int(data["General"]["nReprDays"])
+    EOM["D"] = Array{Float64}(undef, n_timesteps, n_repr_days_cfg, length(scenarios))
     EOM["W"] = Dict()
 
     # Fill demand for each scenario (map back to source year)
@@ -17,16 +19,28 @@ function define_EOM_parameters!(EOM::Dict, data::Dict, ts::Dict, repr_days::Dict
         end
         load_col === nothing && error("Required column LOAD not found for scenario year index $year_idx. Available columns: $(join(string.(cols), ", "))")
 
-        EOM["D"][:, :, scen_idx] = [
+        periods = repr_days[year_idx][!, :periods]
+        weights = repr_days[year_idx][!, :weights]
+        n_repr_days_available = length(periods)
+        n_repr_days_used = min(n_repr_days_cfg, n_repr_days_available)
+
+        if n_repr_days_available < n_repr_days_cfg
+            @warn "nReprDays in config ($n_repr_days_cfg) exceeds available representative days ($n_repr_days_available) for scenario index $scen_idx; using first $n_repr_days_used day(s)."
+        end
+
+        # Build demand block using the available representative days.
+        demand_block = [
             begin
-                row_idx = round(Int, data["General"]["nTimesteps"] * (repr_days[year_idx][!, :periods][jd] - 1) + jh)
+                row_idx = round(Int, n_timesteps * (periods[jd] - 1) + jh)
                 raw_demand = ts[year_idx][row_idx, load_col]
                 raw_demand / 10000
             end
-            for jh = 1:data["General"]["nTimesteps"], jd = 1:data["General"]["nReprDays"]
+            for jh = 1:n_timesteps, jd = 1:n_repr_days_used
         ]
+        EOM["D"][:, :, scen_idx] .= 0.0
+        EOM["D"][:, 1:n_repr_days_used, scen_idx] = demand_block
 
-        EOM["W"][scen_idx] = Dict(jd => repr_days[year_idx][!, :weights][jd] for jd = 1:data["General"]["nReprDays"])
+        EOM["W"][scen_idx] = Dict(jd => (jd <= n_repr_days_used ? weights[jd] : 0.0) for jd = 1:n_repr_days_cfg)
     end
 
     return EOM

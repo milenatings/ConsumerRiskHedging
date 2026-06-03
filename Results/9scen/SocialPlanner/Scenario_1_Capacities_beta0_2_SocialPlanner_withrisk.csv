@@ -1,0 +1,8 @@
+Agent;Type;Installed_Capacity_MW;PV_Capacity_MW;Storage_Capacity_MWh;Inverter_PV_Capacity_MW;Inverter_Storage_Capacity_MW
+SolarCommercial;Generator;-2.5841783734530813e-6;;;;
+MidMerit;Generator;165.56048873983008;;;;
+Baseload;Generator;1431.9594345612672;;;;
+Peak;Generator;140.7364356438521;;;;
+WindOnshore;Generator;0.00012235231654675072;;;;
+TypeA;Consumer;;-5.874299678767194e-6;9.912762567773707e-6;0.0010001693667700752;1.977037008110552e-5
+TypeB;Consumer;;-6.423664279359574e-6;9.912762567773968e-6;0.001000178203868263;1.9770370081132144e-5
